@@ -511,6 +511,46 @@ test('runAgent sweeps after a round under another uid and fails the round if any
   assert.equal(JSON.parse(fs.readFileSync(path.join(runDir, 'result.json'), 'utf8')).stopReason, 'error');
 });
 
+// Whatever breaks on the server's side of a round, nothing of the agent's
+// uid survives it: the sweep runs on the way out, and a failed sweep is
+// still the round's error.
+test('runAgent sweeps under another uid also when the round breaks on the server side', async (t) => {
+  const { workdir, home, runDir } = setup();
+  const { agent } = fake([]);
+  let pid = null;
+  // The agent's process group, as the real sweep would kill the agent's uid.
+  const killAgent = () => {
+    if (!pid) return;
+    try {
+      process.kill(-pid, 'SIGKILL');
+    } catch { /* gone */ }
+  };
+  t.after(killAgent);
+  const crash = (child) => {
+    pid = child.pid;
+    throw new Error('the client side broke');
+  };
+  const run = (sweep) => runAgent({
+    agent, workdir, prompt: 'x', sessionId: null, runDir, home, uid: process.getuid(), gid: process.getgid(),
+    processes: { separate: true, sweep, afterSpawn: crash },
+  });
+  const swept = [];
+  await assert.rejects(run(async (uid) => {
+    swept.push(uid);
+    killAgent();
+    return null;
+  }), /the client side broke/);
+  assert.deepEqual(swept, [process.getuid()]);
+
+  await assert.rejects(run(async () => {
+    killAgent();
+    return 'agent processes still running after the round: 123';
+  }), /the client side broke/);
+  const written = JSON.parse(fs.readFileSync(path.join(runDir, 'result.json'), 'utf8'));
+  assert.equal(written.stopReason, 'error');
+  assert.match(written.error, /still running after the round: 123/);
+});
+
 test('runAgent never sweeps as the server\'s own uid', async () => {
   const { workdir, home, runDir } = setup();
   const { agent } = fake([{ say: 'ok' }]);

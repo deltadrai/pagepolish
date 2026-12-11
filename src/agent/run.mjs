@@ -204,10 +204,10 @@ export async function sweepUser(uid, { list = listProcesses, kill = killPid, wai
 // stopReason "error". `tools`: 'policy' lets the permission policy decide,
 // 'none' rejects every tool call. `processes` is for tests: { separate, sweep }
 // override whether the round counts as run under another uid and the sweep
-// that follows it.
+// that follows it; afterSpawn(child) is called once the agent started.
 export async function runAgent({ agent, workdir, prompt, sessionId = null, runDir, home, uid = null, gid = null, graceSeconds = 30, tools = 'policy', command = agent.command, processes = {}, envOverrides = {} }) {
   if (tools !== 'policy' && tools !== 'none') throw new Error(`unknown tools mode: ${JSON.stringify(tools)}`);
-  const { separate = uid !== null && uid !== process.getuid(), sweep = sweepUser } = processes;
+  const { separate = uid !== null && uid !== process.getuid(), sweep = sweepUser, afterSpawn = () => {} } = processes;
   const startedAt = new Date().toISOString();
   fs.mkdirSync(runDir, { recursive: true, mode: 0o700 });
   fs.chmodSync(runDir, 0o700);
@@ -215,15 +215,23 @@ export async function runAgent({ agent, workdir, prompt, sessionId = null, runDi
   const transcript = cappedFile(path.join(runDir, 'transcript.ndjson'), TRANSCRIPT_MAX, '{"truncated":true}\n');
   const stderrLog = cappedFile(path.join(runDir, 'stderr.log'), STDERR_MAX, '\n[stderr truncated]\n');
   const result = { stopReason: 'error', text: '', sessionId, error: null };
+  let started = false;
   try {
-    if (await converse() && separate) {
-      const problem = await sweep(uid);
+    await converse();
+  } finally {
+    // Also when the round broke on this side: nothing of the agent may survive it.
+    if (started && separate) {
+      let problem;
+      try {
+        problem = await sweep(uid);
+      } catch (err) {
+        problem = `cannot sweep the agent's processes: ${err.message}`;
+      }
       if (problem) {
         result.stopReason = 'error';
         result.error = result.error ? `${result.error}; ${problem}` : problem;
       }
     }
-  } finally {
     await Promise.all([transcript.end(), stderrLog.end()]);
     const { stopReason, error } = result;
     fs.writeFileSync(path.join(runDir, 'result.json'), `${JSON.stringify({ stopReason, sessionId: result.sessionId, error, startedAt, finishedAt: new Date().toISOString() }, null, 2)}\n`);
@@ -259,8 +267,10 @@ export async function runAgent({ agent, workdir, prompt, sessionId = null, runDi
       });
     } catch (err) {
       result.error = `cannot start the agent: ${err.message}`;
-      return false;
+      return;
     }
+    started = true;
+    afterSpawn(child);
 
     let exit = null;
     let fail;
@@ -392,7 +402,6 @@ export async function runAgent({ agent, workdir, prompt, sessionId = null, runDi
       result.error = exit && !killedForTime ? exitMessage(exit, stderrTail) : err.message;
       await stop({ settle: 0, term: !killedForTime });
     }
-    return true;
   }
 }
 
