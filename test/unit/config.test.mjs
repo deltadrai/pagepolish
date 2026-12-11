@@ -57,7 +57,7 @@ test('loadEnv defaults', () => {
   assert.equal(e.publicUrl.href, 'https://pages.example.com/');
   assert.equal(e.stateRepo, minimalEnv.PAGEPOLISH_STATE_REPO);
   assert.equal(e.oidc.groupsClaim, 'groups');
-  assert.deepEqual(e.oidc, { issuer: 'https://sso.example.com', clientId: 'pagepolish', clientSecret: 's3cret', groupsClaim: 'groups' });
+  assert.deepEqual(e.oidc, { issuer: 'https://sso.example.com', clientId: 'pagepolish', clientSecret: 's3cret', groupsClaim: 'groups', scopes: 'openid profile email' });
   assert.equal(e.pollSeconds, 120);
   assert.equal(e.statePushSeconds, 60);
   assert.equal(e.folderCacheSeconds, 10);
@@ -409,4 +409,24 @@ test('an unreadable _FILE is refused, naming the variable and the path', (t) => 
     throwsConfig(() => loadEnv({ ...env, [`${name}_FILE`]: missing }), `${name}_FILE`, missing);
   }
   throwsConfig(() => loadEnv({ ...minimalEnv, PAGEPOLISH_WEBDAV_PASSWORD_FILE: dir }), 'PAGEPOLISH_WEBDAV_PASSWORD_FILE', dir);
+});
+
+test('loadEnv: PAGEPOLISH_OIDC_SCOPES is space-separated, de-duplicated and single-space joined', () => {
+  const scopes = (v) => loadEnv({ ...minimalEnv, PAGEPOLISH_OIDC_SCOPES: v }).oidc.scopes;
+  assert.equal(scopes('openid profile email groups'), 'openid profile email groups');
+  assert.equal(scopes('  openid   groups\tgroups  openid '), 'openid groups');
+  assert.equal(loadEnv({ ...minimalEnv, PAGEPOLISH_OIDC_SCOPES: '' }).oidc.scopes, 'openid profile email');
+});
+
+test('loadEnv: PAGEPOLISH_OIDC_SCOPES must contain openid', () => {
+  assert.throws(() => loadEnv({ ...minimalEnv, PAGEPOLISH_OIDC_SCOPES: 'profile groups' }),
+    (e) => e instanceof ConfigError && /PAGEPOLISH_OIDC_SCOPES.*openid/.test(e.message));
+});
+
+test('loadEnv: PAGEPOLISH_OIDC_SCOPES rejects characters outside an RFC 6749 scope token', () => {
+  for (const bad of ['openid "groups"', 'openid a\\b', 'openid gr\u00f6ups']) {
+    assert.throws(() => loadEnv({ ...minimalEnv, PAGEPOLISH_OIDC_SCOPES: bad }),
+      (e) => e instanceof ConfigError && /PAGEPOLISH_OIDC_SCOPES/.test(e.message), bad);
+  }
+  assert.equal(loadEnv({ ...minimalEnv, PAGEPOLISH_OIDC_SCOPES: 'openid urn:x/y.z-1_2' }).oidc.scopes, 'openid urn:x/y.z-1_2');
 });

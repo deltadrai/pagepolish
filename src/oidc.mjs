@@ -85,15 +85,17 @@ export class Oidc {
   #clientSecret;
   #redirectUri;
   #groupsClaim;
+  #scopes;
   #key;
   #endpoints = null;
 
-  constructor({ issuer, clientId, clientSecret, redirectUri, groupsClaim = 'groups', key }) {
+  constructor({ issuer, clientId, clientSecret, redirectUri, groupsClaim = 'groups', scopes = 'openid profile email', key }) {
     this.#issuer = issuer;
     this.#clientId = clientId;
     this.#clientSecret = clientSecret;
     this.#redirectUri = redirectUri;
     this.#groupsClaim = groupsClaim;
+    this.#scopes = scopes;
     this.#key = key;
   }
 
@@ -130,7 +132,7 @@ export class Oidc {
     url.searchParams.set('response_type', 'code');
     url.searchParams.set('client_id', this.#clientId);
     url.searchParams.set('redirect_uri', this.#redirectUri);
-    url.searchParams.set('scope', 'openid profile email');
+    url.searchParams.set('scope', this.#scopes);
     url.searchParams.set('state', state);
     url.searchParams.set('nonce', nonce);
     url.searchParams.set('code_challenge', challenge);

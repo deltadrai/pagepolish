@@ -67,6 +67,7 @@ const oidc = new Oidc({
   clientSecret: env.oidc.clientSecret,
   redirectUri: `${env.origin}/_pagepolish/callback`,
   groupsClaim: env.oidc.groupsClaim,
+  scopes: env.oidc.scopes,
   key,
 });
 const sites = new Sites({ dataDir: serverDir });

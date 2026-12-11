@@ -84,12 +84,24 @@ In your OIDC provider, create a confidential client:
 
 - redirect URI: `<public url>/_pagepolish/callback`, for example
   `https://pages.example.com/_pagepolish/callback`;
-- scopes `openid profile email`; authorization code flow with PKCE;
+- scopes `openid profile email` (see `PAGEPOLISH_OIDC_SCOPES` and
+  [Identity providers](#identity-providers)); authorization code flow with PKCE;
 - the user's groups in the **ID token**, in a claim named `groups` (or set
   `PAGEPOLISH_OIDC_GROUPS_CLAIM`).
 
 The issuer must be an `https://` URL. `http://` is accepted only for a
 provider on the loopback address of the same machine.
+
+#### Identity providers
+
+Some providers put the groups into the ID token only when the `groups` scope
+is requested. Without it every user has no roles and is turned away.
+
+- **Gitea**: set `PAGEPOLISH_OIDC_SCOPES="openid profile email groups"`. The
+  `groups` claim then lists the user's organisations and teams; see Gitea's
+  documentation for the exact names, and use those in `[roles]`.
+- **Nextcloud** (OIDC apps): likewise request the `groups` scope the same way.
+- The claim name stays configurable with `PAGEPOLISH_OIDC_GROUPS_CLAIM`.
 
 ### 4. Write the env file
 
@@ -330,6 +342,7 @@ Empty variables count as unset.
 | `PAGEPOLISH_OIDC_CLIENT_ID` | required | client id |
 | `PAGEPOLISH_OIDC_CLIENT_SECRET` | required (or `_FILE`) | client secret |
 | `PAGEPOLISH_OIDC_GROUPS_CLAIM` | `groups` | ID token claim that holds the groups |
+| `PAGEPOLISH_OIDC_SCOPES` | `openid profile email` | space-separated scopes requested at login; must contain `openid` |
 | `PAGEPOLISH_GIT_CREDENTIALS` | empty | space-separated `https://user:token@host` entries (https only; no path, query or fragment) |
 | `PAGEPOLISH_WEBDAV_PASSWORD` | empty | password for `[folder].user` |
 | `PAGEPOLISH_OIDC_CLIENT_SECRET_FILE`, `PAGEPOLISH_GIT_CREDENTIALS_FILE`, `PAGEPOLISH_WEBDAV_PASSWORD_FILE` | unset | path of a file holding the secret instead of the variable; not both |

@@ -28,6 +28,19 @@ async function authorize(location) {
 }
 const loginCookie = (setCookie) => setCookie.split(';')[0];
 
+test('startLogin asks for openid profile email by default', async (t) => {
+  const { client } = await setup(t);
+  assert.equal(new URL(client.startLogin('/').location).searchParams.get('scope'), 'openid profile email');
+});
+
+test('configured scopes reach the authorize URL and the round trip still works', async (t) => {
+  const { client } = await setup(t, { oidc: { scopes: 'openid profile email groups' } });
+  const { location, cookie } = client.startLogin('/x.html');
+  assert.equal(new URL(location).searchParams.get('scope'), 'openid profile email groups');
+  const { user } = await client.finishLogin(await authorize(location), loginCookie(cookie));
+  assert.equal(user.id, 'u-1');
+});
+
 test('OIDC round trip against the fake provider', async (t) => {
   const { client } = await setup(t);
   const { location, cookie } = client.startLogin('/bom/x.html');

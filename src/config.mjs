@@ -110,6 +110,17 @@ function checkCredentials(value) {
   return value;
 }
 
+// RFC 6749 scope-token: printable ASCII without space, '"' and '\\'.
+const SCOPE_TOKEN = /^[\x21\x23-\x5B\x5D-\x7E]+$/;
+
+function parseScopes(raw) {
+  const scopes = [...new Set(raw.split(/\s+/).filter(Boolean))];
+  const bad = scopes.find((s) => !SCOPE_TOKEN.test(s));
+  if (bad !== undefined) throw new ConfigError(`PAGEPOLISH_OIDC_SCOPES: "${bad}" is not a valid scope (printable ASCII, no space, " or \\)`);
+  if (!scopes.includes('openid')) throw new ConfigError('PAGEPOLISH_OIDC_SCOPES must contain "openid"');
+  return scopes.join(' ');
+}
+
 export function loadEnv(env = process.env) {
   const oidcSecret = secret(env, 'PAGEPOLISH_OIDC_CLIENT_SECRET');
   const gitCredentials = checkCredentials((secret(env, 'PAGEPOLISH_GIT_CREDENTIALS') ?? '').split(/\s+/).filter(Boolean).join(' '));
@@ -134,6 +145,7 @@ export function loadEnv(env = process.env) {
       clientId: env.PAGEPOLISH_OIDC_CLIENT_ID,
       clientSecret: oidcSecret,
       groupsClaim: read(env, 'PAGEPOLISH_OIDC_GROUPS_CLAIM', 'groups'),
+      scopes: parseScopes(read(env, 'PAGEPOLISH_OIDC_SCOPES', 'openid profile email')),
     },
     gitCredentials,
     webdavPassword,
