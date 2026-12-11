@@ -4,9 +4,16 @@
 # becomes pagepolish, keeping only the capabilities it needs to start the agent
 # as its own user and to stop it: CAP_SETUID, CAP_SETGID, CAP_KILL.
 #   entrypoint.sh            the server
-#   entrypoint.sh sandbox    test/sandbox.mjs (mounted at /app/test) instead
+#   entrypoint.sh sandbox    test/sandbox.mjs (mounted at /app/test) instead,
+#                            in a fresh data directory, never the volume
 set -eu
 
+# The sandbox test writes its own secrets where the server keeps them.
+if [ "${1:-}" = sandbox ]; then
+  PAGEPOLISH_DATA_DIR=$(mktemp -d /tmp/pagepolish-sandbox.XXXXXX)
+  chmod 0755 "$PAGEPOLISH_DATA_DIR"
+  export PAGEPOLISH_DATA_DIR
+fi
 data=${PAGEPOLISH_DATA_DIR:-/data}
 work=$data/work
 home=$work/agent-home

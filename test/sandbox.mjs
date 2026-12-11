@@ -4,6 +4,9 @@
 // server's, and fails. Every check prints "ok" or "FAIL"; the exit code is 1
 // if any failed.
 //   podman run --rm -v "$PWD/test:/app/test:ro" pagepolish sandbox
+// It writes secrets of its own where the server keeps them (the state
+// repository's pagepolish.toml, git-credentials), so the entrypoint gives it a
+// fresh data directory; one that holds a state repository is refused.
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -24,6 +27,11 @@ const FAKE = path.join(import.meta.dirname, 'fake-acp-agent.mjs');
 const SECRET = `sandbox-secret-${crypto.randomBytes(9).toString('hex')}`;
 // CAP_KILL (5), CAP_SETGID (6), CAP_SETUID (7).
 const SERVER_CAPS = 0xe0n;
+
+if (fs.existsSync(path.join(SERVER, 'state', '.git'))) {
+  console.error(`sandbox: refusing to run on ${DATA}: it holds a state repository (a real data volume?); use a fresh data directory`);
+  process.exit(2);
+}
 
 let failed = 0;
 function check(name, ok, detail = '') {
