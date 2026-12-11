@@ -1,0 +1,281 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { canRunAs, checkAgentUser, makeAgentRunner, runAgent } from '../../src/agent/run.mjs';
+import { tmpDir } from '../helpers.mjs';
+
+const FAKE = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'fake-acp-agent.mjs');
+
+// The fake agent reads its script and log from the env, so those two names are
+// what [agent].env lists.
+function fake(steps) {
+  const dir = tmpDir('fake-agent-');
+  const script = path.join(dir, 'script.json');
+  const logFile = path.join(dir, 'log.ndjson');
+  fs.writeFileSync(script, JSON.stringify(steps));
+  process.env.FAKE_ACP_SCRIPT = script;
+  process.env.FAKE_ACP_LOG = logFile;
+  return {
+    agent: { command: [process.execPath, FAKE], env: ['FAKE_ACP_SCRIPT', 'FAKE_ACP_LOG'], timeLimit: 60 },
+    events: () => (fs.existsSync(logFile) ? fs.readFileSync(logFile, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []),
+  };
+}
+
+function setup() {
+  const base = fs.realpathSync(tmpDir('round-'));
+  const workdir = path.join(base, 'work');
+  fs.mkdirSync(workdir);
+  fs.writeFileSync(path.join(workdir, 'index.html'), '<h1>old</h1>\n');
+  const home = path.join(base, 'home');
+  fs.mkdirSync(home);
+  return { base, workdir, home, runDir: path.join(base, 'server', 'runs', 'r1') };
+}
+
+const readLines = (file) => fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
+const alive = (pid) => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+test('runAgent: the agent edits with its own tools, client fs and execute are refused, text is collected', async () => {
+  const { base, workdir, home, runDir } = setup();
+  const { agent, events } = fake([
+    { local: ['index.html', '<h1>new</h1>\n'] },
+    { write: ['index.html', 'through client fs'] },
+    { write: [path.join(base, 'x'), 'outside'] },
+    { permission: { kind: 'edit', path: 'index.html' } },
+    { permission: { kind: 'execute', path: 'index.html' } },
+    { say: '## c1\n' },
+    { say: 'done' },
+  ]);
+  const result = await runAgent({ agent, workdir, prompt: 'Polish it.', sessionId: null, runDir, home, uid: null, gid: null });
+  assert.deepEqual(result, { stopReason: 'end_turn', text: '## c1\ndone', sessionId: 'fake-session-1', error: null });
+  assert.equal(fs.readFileSync(path.join(workdir, 'index.html'), 'utf8'), '<h1>new</h1>\n');
+  assert.equal(fs.existsSync(path.join(base, 'x')), false);
+
+  const log = events();
+  assert.deepEqual(log.find((e) => e.event === 'initialize').clientCapabilities, { fs: { readTextFile: false, writeTextFile: false }, terminal: false });
+  assert.deepEqual(log.find((e) => e.event === 'session/new'), { event: 'session/new', cwd: workdir, mcpServers: [] });
+  assert.equal(log.find((e) => e.event === 'prompt').text, 'Polish it.');
+  const writes = log.filter((e) => e.event === 'write');
+  assert.equal(writes.length, 2);
+  for (const w of writes) assert.equal(w.ok, false);
+  const permissions = log.filter((e) => e.event === 'permission');
+  assert.deepEqual(permissions.map((p) => [p.kind, p.outcome]), [
+    ['edit', { outcome: 'selected', optionId: 'allow' }],
+    ['execute', { outcome: 'selected', optionId: 'reject' }],
+  ]);
+});
+
+test('runAgent writes prompt, transcript, stderr and result into a private run dir', async () => {
+  const { workdir, home, runDir } = setup();
+  const { agent } = fake([{ permission: { kind: 'execute', path: 'index.html' } }, { write: ['index.html', 'x'] }, { say: 'ok' }]);
+  agent.command = ['/bin/sh', '-c', 'echo agent-noise >&2; exec "$0" "$@"', ...agent.command];
+  const result = await runAgent({ agent, workdir, prompt: 'Polish it.', sessionId: null, runDir, home, uid: null, gid: null });
+  assert.equal(result.error, null);
+  assert.equal(fs.statSync(runDir).mode & 0o777, 0o700);
+  assert.equal(fs.readFileSync(path.join(runDir, 'prompt.md'), 'utf8'), 'Polish it.');
+  assert.match(fs.readFileSync(path.join(runDir, 'stderr.log'), 'utf8'), /agent-noise/);
+
+  const transcript = readLines(path.join(runDir, 'transcript.ndjson'));
+  const out = transcript.filter((l) => l.dir === 'out').map((l) => l.message);
+  const incoming = transcript.filter((l) => l.dir === 'in').map((l) => l.message);
+  assert.deepEqual(out.filter((m) => m.method).map((m) => m.method), ['initialize', 'session/new', 'session/prompt']);
+  const ask = incoming.find((m) => m.method === 'session/request_permission');
+  assert.deepEqual(out.find((m) => m.id === ask.id && !m.method).result, { outcome: { outcome: 'selected', optionId: 'reject' } });
+  const fsAsk = incoming.find((m) => m.method === 'fs/write_text_file');
+  assert.equal(out.find((m) => m.id === fsAsk.id && !m.method).error.code, -32601);
+  assert.ok(incoming.some((m) => m.result?.stopReason === 'end_turn'));
+  for (const line of transcript) assert.ok(!Number.isNaN(Date.parse(line.at)));
+
+  const saved = JSON.parse(fs.readFileSync(path.join(runDir, 'result.json'), 'utf8'));
+  assert.deepEqual(Object.keys(saved).sort(), ['error', 'finishedAt', 'sessionId', 'startedAt', 'stopReason']);
+  assert.equal(saved.stopReason, 'end_turn');
+  assert.equal(saved.sessionId, 'fake-session-1');
+  assert.ok(Date.parse(saved.finishedAt) >= Date.parse(saved.startedAt));
+});
+
+test('runAgent loads the earlier session when the agent can', async () => {
+  const { workdir, home, runDir } = setup();
+  const { agent, events } = fake([{ say: 'again' }]);
+  const result = await runAgent({ agent, workdir, prompt: 'Round 2.', sessionId: 'fake-session-7', runDir, home, uid: null, gid: null });
+  assert.equal(result.sessionId, 'fake-session-7');
+  assert.equal(result.text, 'again');
+  const log = events();
+  assert.deepEqual(log.find((e) => e.event === 'session/load'), { event: 'session/load', sessionId: 'fake-session-7', cwd: workdir });
+  assert.equal(log.some((e) => e.event === 'session/new'), false);
+});
+
+test('runAgent cancels at the time limit', async () => {
+  const { workdir, home, runDir } = setup();
+  const { agent, events } = fake([{ say: 'working' }, { sleep: 10000 }, { say: 'never' }]);
+  agent.timeLimit = 1;
+  const started = Date.now();
+  const result = await runAgent({ agent, workdir, prompt: 'Slow.', sessionId: null, runDir, home, uid: null, gid: null, graceSeconds: 3 });
+  assert.ok(Date.now() - started < 4000, 'stopped by the cancel, not the kill');
+  assert.equal(result.stopReason, 'cancelled');
+  assert.match(result.error, /time limit/);
+  assert.equal(result.text, 'working');
+  assert.equal(events().filter((e) => e.event === 'cancel').length, 1);
+});
+
+test('runAgent kills an agent that ignores the time limit, with its children', async () => {
+  const { base, workdir, home, runDir } = setup();
+  const pidFile = path.join(base, 'child.pid');
+  // Never answers, and leaves a grandchild behind in its process group.
+  const script = `const c = require('child_process').spawn('sleep', ['60'], { stdio: 'ignore' });
+    require('fs').writeFileSync(${JSON.stringify(pidFile)}, String(c.pid));
+    process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);`;
+  const agent = { command: [process.execPath, '-e', script], env: [], timeLimit: 1 };
+  const started = Date.now();
+  // With ids given, signals go through a helper started as that uid.
+  const result = await runAgent({ agent, workdir, prompt: 'x', sessionId: null, runDir, home, uid: process.getuid(), gid: process.getgid(), graceSeconds: 1 });
+  assert.ok(Date.now() - started < 6000);
+  assert.equal(result.stopReason, 'error');
+  assert.match(result.error, /time limit/);
+  const grandchild = Number(fs.readFileSync(pidFile, 'utf8'));
+  for (let i = 0; i < 50 && alive(grandchild); i++) await new Promise((r) => setTimeout(r, 20));
+  assert.equal(alive(grandchild), false, 'the whole process group is gone');
+});
+
+test('runAgent reports an agent that dies mid-round', async () => {
+  const { workdir, home, runDir } = setup();
+  const { agent } = fake([{ say: 'starting' }, { exit: 3 }]);
+  const result = await runAgent({ agent, workdir, prompt: 'x', sessionId: null, runDir, home, uid: null, gid: null });
+  assert.equal(result.stopReason, 'error');
+  assert.match(result.error, /exited with code 3/);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(runDir, 'result.json'), 'utf8')).stopReason, 'error');
+});
+
+test('runAgent with a missing command sets an error and does not throw', async () => {
+  const { workdir, home, runDir } = setup();
+  const agent = { command: ['/nonexistent/pagepolish-agent'], env: [], timeLimit: 5 };
+  const result = await runAgent({ agent, workdir, prompt: 'x', sessionId: null, runDir, home, uid: null, gid: null });
+  assert.equal(result.stopReason, 'error');
+  assert.match(result.error, /exited with code 127/);
+  assert.match(result.error, /not found|No such file/);
+  assert.equal(result.sessionId, null);
+});
+
+test('runAgent passes only the listed env', async () => {
+  const { workdir, home, runDir } = setup();
+  const { agent } = fake([{ probe: 'env' }]);
+  process.env.PAGEPOLISH_OIDC_CLIENT_SECRET = 'top-secret';
+  process.env.PAGEPOLISH_TEST_LISTED = 'listed-value';
+  process.env.LANG = 'C.UTF-8';
+  agent.env.push('PAGEPOLISH_TEST_LISTED');
+  try {
+    const result = await runAgent({ agent, workdir, prompt: 'x', sessionId: null, runDir, home, uid: null, gid: null });
+    const env = JSON.parse(result.text.slice('probe env: '.length));
+    assert.equal(env.PAGEPOLISH_OIDC_CLIENT_SECRET, undefined);
+    assert.doesNotMatch(result.text, /top-secret/);
+    assert.equal(env.PAGEPOLISH_TEST_LISTED, 'listed-value');
+    assert.equal(env.HOME, home);
+    assert.equal(env.LANG, 'C.UTF-8');
+    assert.equal(env.PATH, process.env.PATH);
+    const allowed = new Set(['PATH', 'HOME', 'LANG', 'LC_ALL', 'TMPDIR', 'SSL_CERT_FILE', 'PAGEPOLISH_TEST_LISTED', 'FAKE_ACP_SCRIPT', 'FAKE_ACP_LOG',
+      'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'no_proxy', 'all_proxy',
+      'PWD', 'SHLVL', '_']); // the last three are set by /bin/sh itself
+    for (const name of Object.keys(env)) assert.ok(allowed.has(name), `unexpected ${name}`);
+  } finally {
+    delete process.env.PAGEPOLISH_OIDC_CLIENT_SECRET;
+    delete process.env.PAGEPOLISH_TEST_LISTED;
+  }
+});
+
+test('files the agent creates stay group-writable', async () => {
+  const { workdir, home, runDir } = setup();
+  const { agent } = fake([{ local: ['sub/new.html', 'x'] }]);
+  const old = process.umask(0o077);
+  try {
+    await runAgent({ agent, workdir, prompt: 'x', sessionId: null, runDir, home, uid: null, gid: null });
+  } finally {
+    process.umask(old);
+  }
+  assert.equal(fs.statSync(path.join(workdir, 'sub', 'new.html')).mode & 0o777, 0o660);
+  assert.equal(fs.statSync(path.join(workdir, 'sub')).mode & 0o777, 0o770);
+});
+
+test('checkAgentUser refuses a missing user and the server\'s own', async () => {
+  assert.equal(await checkAgentUser('pagepolish-no-such-user-x'), null);
+  assert.equal(await checkAgentUser(''), null);
+  assert.equal(await checkAgentUser(os.userInfo().username), null, 'the agent never runs as the server\'s uid');
+  assert.equal(await canRunAs({ uid: process.getuid(), gid: process.getgid() }), true);
+  assert.equal(await canRunAs({ uid: 0, gid: 0 }), process.getuid() === 0);
+});
+
+function runner(t, { ids = null, unsafeSameUser = true, agent } = {}) {
+  const data = tmpDir('data-');
+  const logs = [];
+  const r = makeAgentRunner({
+    settings: () => agent,
+    ids,
+    unsafeSameUser,
+    home: path.join(data, 'work', 'agent-home'),
+    workBase: path.join(data, 'work', 'runs'),
+    runsDir: path.join(data, 'server', 'runs'),
+    log: (m) => logs.push(m),
+  });
+  return { r, logs, data };
+}
+
+test('AgentRunner is not ready without an agent user or the unsafe flag', async (t) => {
+  const { r } = runner(t, { unsafeSameUser: false, agent: fake([]).agent });
+  assert.equal(r.ready, false);
+  assert.equal(r.reason, 'agent user not available');
+  await assert.rejects(r.run({ workdir: '/tmp', prompt: 'x', sessionId: null, runName: 'a' }), /agent user not available/);
+});
+
+test('AgentRunner prepares, runs one round at a time, warns when unsafe, discards', async (t) => {
+  const { agent, events } = fake([{ say: 'a' }, { sleep: 300 }, { local: ['index.html', 'changed'] }]);
+  const { r, logs, data } = runner(t, { agent });
+  assert.equal(r.ready, true);
+  assert.equal(r.reason, null);
+  assert.equal(fs.statSync(path.join(data, 'work', 'runs')).mode & 0o7777, 0o2770);
+  assert.equal(fs.statSync(path.join(data, 'work', 'agent-home')).mode & 0o7777, 0o2770);
+  assert.equal(fs.statSync(path.join(data, 'server', 'runs')).mode & 0o7777, 0o700);
+
+  const from = tmpDir('site-');
+  fs.writeFileSync(path.join(from, 'index.html'), 'old');
+  const one = await r.prepare({ from, files: null });
+  const two = await r.prepare({ from, files: ['index.html'] });
+  assert.equal(path.dirname(one.dir), path.join(data, 'work', 'runs'));
+  const [a, b] = await Promise.all([
+    r.run({ workdir: one.dir, prompt: 'one', sessionId: null, runName: 'rev1-1' }),
+    r.run({ workdir: two.dir, prompt: 'two', sessionId: null, runName: 'rev2-1' }),
+  ]);
+  assert.equal(a.error, null);
+  assert.equal(b.error, null);
+  const resultOf = (name) => JSON.parse(fs.readFileSync(path.join(data, 'server', 'runs', name, 'result.json'), 'utf8'));
+  assert.ok(Date.parse(resultOf('rev2-1').startedAt) >= Date.parse(resultOf('rev1-1').finishedAt), 'the second waited for the first');
+  assert.equal(events().filter((e) => e.event === 'prompt').length, 2);
+  assert.equal(logs.filter((m) => /UNSAFE/.test(m)).length, 2, 'a warning on every round');
+  assert.equal(fs.readFileSync(path.join(one.dir, 'index.html'), 'utf8'), 'changed');
+
+  await assert.rejects(r.run({ workdir: one.dir, prompt: 'x', sessionId: null, runName: '../escape' }), /run name/);
+
+  await r.discard(one.dir);
+  assert.equal(fs.existsSync(one.dir), false);
+  await r.discard(one.dir);
+  await r.discard(from);
+  assert.equal(fs.existsSync(from), true, 'only workdirs are removed');
+});
+
+test('AgentRunner with an agent user does not warn', async (t) => {
+  const { agent } = fake([{ say: 'ok' }]);
+  const { r, logs } = runner(t, { agent, ids: { uid: process.getuid(), gid: process.getgid() }, unsafeSameUser: false });
+  assert.equal(r.ready, true);
+  const from = tmpDir('site-');
+  fs.writeFileSync(path.join(from, 'index.html'), 'old');
+  const { dir } = await r.prepare({ from, files: null });
+  const result = await r.run({ workdir: dir, prompt: 'x', sessionId: null, runName: 'r' });
+  assert.equal(result.text, 'ok');
+  assert.deepEqual(logs, []);
+});

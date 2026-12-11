@@ -1,9 +1,12 @@
 // pagepolish: loads the configuration, opens the state repository, mirrors the
 // sites and serves them. Layout under PAGEPOLISH_DATA_DIR/server: state/ (the
 // state clone), sites/<name>/ (site clones), cache/ (WebDAV folder files),
-// session.key, git-credentials.
+// runs/ (agent run logs), session.key, git-credentials. Under
+// PAGEPOLISH_DATA_DIR/work, shared with the agent's user: runs/ (workdirs)
+// and agent-home/.
 import http from 'node:http';
 import path from 'node:path';
+import { checkAgentUser, makeAgentRunner } from './src/agent/run.mjs';
 import { Comments } from './src/comments.mjs';
 import { ConfigError, loadEnv, parseSettings } from './src/config.mjs';
 import { configureGit } from './src/git.mjs';
@@ -36,6 +39,7 @@ try {
 
 configureGit({ dataDir: env.dataDir, credentials: env.gitCredentials, author: env.gitAuthor });
 const serverDir = path.join(path.resolve(env.dataDir), 'server');
+const workDir = path.join(path.resolve(env.dataDir), 'work');
 
 const state = new StateRepo({ url: env.stateRepo, dir: path.join(serverDir, 'state'), pushSeconds: env.statePushSeconds });
 try {
@@ -75,8 +79,22 @@ const makeWebdav = (folder) => folder && new WebDav({
 const folderKey = (folder) => folder && `${folder.webdav}\n${folder.user}`;
 let webdav = makeWebdav(settings.folder);
 
+const agentIds = await checkAgentUser(env.agentUser);
+if (agentIds) log(`agent user ${env.agentUser} is available (uid ${agentIds.uid})`);
+else if (env.unsafeSameUser) log(`agent user ${env.agentUser} is not available; PAGEPOLISH_UNSAFE_SAME_USER is set, so the agent runs as the server's own user`);
+else log(`agent user ${env.agentUser} is not available: agent rounds are off`);
+const agent = makeAgentRunner({
+  settings: () => settings.agent,
+  ids: agentIds,
+  unsafeSameUser: env.unsafeSameUser,
+  home: path.join(workDir, 'agent-home'),
+  workBase: path.join(workDir, 'runs'),
+  runsDir: path.join(serverDir, 'runs'),
+  log,
+});
+
 const server = http.createServer(createHandler({
-  env, settings: () => settings, key, oidc, sites, state, comments: new Comments(state), webdav: () => webdav,
+  env, settings: () => settings, key, oidc, sites, state, comments: new Comments(state), webdav: () => webdav, agent,
 }));
 await new Promise((resolve, reject) => {
   server.once('error', reject);
