@@ -13,6 +13,7 @@ import { ConfigError, loadEnv, parseSettings } from './src/config.mjs';
 import { configureGit } from './src/git.mjs';
 import { createHandler } from './src/http.mjs';
 import { Oidc } from './src/oidc.mjs';
+import { Reviews } from './src/reviews.mjs';
 import { loadOrCreateKey } from './src/session.mjs';
 import { Sites } from './src/sites.mjs';
 import { StateRepo } from './src/state.mjs';
@@ -94,9 +95,12 @@ const agent = makeAgentRunner({
   log,
 });
 const reviewer = makeChangeReviewer({ agent, settings: () => settings });
+const comments = new Comments(state);
+const reviews = new Reviews({ sites, state, comments, agent, reviewer });
+await reviews.recover();
 
 const server = http.createServer(createHandler({
-  env, settings: () => settings, key, oidc, sites, state, comments: new Comments(state), webdav: () => webdav, agent, reviewer,
+  env, settings: () => settings, key, oidc, sites, state, comments, webdav: () => webdav, agent, reviewer, reviews,
 }));
 await new Promise((resolve, reject) => {
   server.once('error', reject);

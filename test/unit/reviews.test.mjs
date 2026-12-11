@@ -1,0 +1,384 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { makeAgentRunner } from '../../src/agent/run.mjs';
+import { Reviews } from '../../src/reviews.mjs';
+import { FIXTURE, sh, startApp, tmpDir } from '../helpers.mjs';
+
+const FAKE = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'fake-acp-agent.mjs');
+const SHEET = '001 beispiel-blatt-ü×.html';
+const SHEET_URL = `/${encodeURIComponent(SHEET)}`;
+const ORIGINAL = fs.readFileSync(path.join(FIXTURE, 'site', SHEET), 'utf8');
+const EDITED = ORIGINAL.replace('Drittens', 'Zweitens');
+
+const anna = { id: 'anna', name: 'Anna', roles: { view: true, comment: true, edit: true } };
+const eve = { id: 'eve', name: 'Eve', roles: { view: true, comment: true, edit: true } };
+const ben = { id: 'ben', name: 'Ben', roles: { view: true, comment: true, edit: false } };
+
+const toml = ({ gitServer }) => `
+[roles]
+view = ["pages"]
+comment = ["pages"]
+edit = ["leads"]
+
+[[site]]
+name = "sample"
+git = "${gitServer.url}/sample.git"
+`;
+
+const allow = { review: async () => ({ verdict: 'allow', reason: '', error: null }) };
+
+// The fake ACP agent: its script can be replaced between rounds.
+function fakeAgent(steps, { timeLimit = 60 } = {}) {
+  const dir = tmpDir('fake-agent-');
+  const script = path.join(dir, 'script.json');
+  const logFile = path.join(dir, 'log.ndjson');
+  const setScript = (s) => fs.writeFileSync(script, JSON.stringify(s));
+  setScript(steps);
+  process.env.FAKE_ACP_SCRIPT = script;
+  process.env.FAKE_ACP_LOG = logFile;
+  return {
+    settings: { command: [process.execPath, FAKE], env: ['FAKE_ACP_SCRIPT', 'FAKE_ACP_LOG'], timeLimit },
+    setScript,
+    events: () => (fs.existsSync(logFile) ? fs.readFileSync(logFile, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []),
+  };
+}
+
+function runner(settings, { unsafeSameUser = true } = {}) {
+  const data = tmpDir('agent-data-');
+  return makeAgentRunner({
+    settings: () => settings,
+    ids: null,
+    unsafeSameUser,
+    home: path.join(data, 'work', 'agent-home'),
+    workBase: path.join(data, 'work', 'runs'),
+    runsDir: path.join(data, 'server', 'runs'),
+    log: () => {},
+  });
+}
+
+// The app with a Reviews over a fake agent (or `agent`), and two open threads
+// on the sheet of live~sample.
+async function setup(t, { steps = [], reviewer = allow, unsafeSameUser = true, agent, timeLimit } = {}) {
+  const fake = fakeAgent(steps, { timeLimit });
+  const logs = [];
+  const app = await startApp(t, {
+    toml,
+    extend: ({ sites, state, comments }) => {
+      const runnerUsed = agent ?? runner(fake.settings, { unsafeSameUser });
+      return { agent: runnerUsed, reviews: new Reviews({ sites, state, comments, agent: runnerUsed, reviewer, log: (m) => logs.push(m) }) };
+    },
+  });
+  const { reviews } = app.extra;
+  thread(app, 'live~sample', 't1', 'Drittens ist falsch, es ist der zweite Punkt.');
+  thread(app, 'live~sample', 't2', 'Gefällt mir.');
+  return { app, reviews, fake, logs, site: app.sites.get('sample') };
+}
+
+function thread(app, scope, id, text, page = SHEET, user = ben) {
+  const now = new Date().toISOString();
+  const { status } = app.comments.put(scope, id, {
+    schema: 2, id, page, url: 'http://x/', type: 'note', text, color: '#f59e0b', anchor: null, geom: null,
+    visibility: 'shared', status: 'open', resolved: false, createdAt: now, updatedAt: now,
+  }, user);
+  assert.equal(status, 201);
+}
+
+const commentsOf = (app, scope, page = SHEET) => Object.fromEntries(app.comments.list(scope, page).comments.map((c) => [c.id, c]));
+const refs = (bare) => sh('git', ['for-each-ref', '--format=%(refname)'], bare).split('\n').filter(Boolean);
+const remoteFile = (bare, ref, rel = SHEET) => sh('git', ['show', `${ref}:site/${rel}`], bare);
+const worktree = (site, id) => path.join(site.worktreesDir, id);
+const say = (text) => ({ say: text });
+
+async function roundDone(reviews, id) {
+  await reviews.idle();
+  return reviews.view(reviews.get(id));
+}
+
+test('send → round → preview → publish', async (t) => {
+  const { app, reviews, site } = await setup(t, {
+    steps: [{ local: [SHEET, EDITED] }, say('## t1\nAus "Drittens" wurde "Zweitens".\n## t2\nDanke, nichts geändert.\n')],
+  });
+  const sent = await reviews.sendSite(anna, 'sample');
+  assert.match(sent.id, /^[a-f0-9]{10}$/);
+  assert.equal(sent.rounds[0].status, 'running');
+  assert.equal(sent.branch, `review/${sent.id}`);
+
+  const view = await roundDone(reviews, sent.id);
+  assert.equal(view.status, 'open');
+  const [round] = view.rounds;
+  assert.equal(round.status, 'ready', round.error);
+  assert.deepEqual(round.threads.toSorted(), ['t1', 't2']);
+  assert.deepEqual(round.pages, [SHEET]);
+  assert.deepEqual(round.files, [SHEET]);
+  assert.deepEqual(round.warnings, []);
+  assert.match(round.commit, /^[0-9a-f]{40}$/);
+
+  // The edit is on the review branch, locally and on the remote; the live clone is untouched.
+  assert.ok(refs(app.bare).includes(`refs/heads/review/${sent.id}`));
+  assert.equal(remoteFile(app.bare, `review/${sent.id}`), EDITED);
+  assert.equal(fs.readFileSync(path.join(worktree(site, sent.id), 'site', SHEET), 'utf8'), EDITED);
+  assert.equal(fs.readFileSync(path.join(site.siteDir, SHEET), 'utf8'), ORIGINAL);
+  assert.match(sh('git', ['log', '-1', '--format=%s', `review/${sent.id}`], app.bare), new RegExp(`^review\\(${sent.id}\\): round 1`));
+
+  const threads = commentsOf(app, 'live~sample');
+  for (const id of ['t1', 't2']) {
+    assert.equal(threads[id].pagepolish.sentIn, `${sent.id}/1`);
+    assert.equal(threads[id].resolved, false);
+    assert.equal(threads[id].replies.at(-1).author, 'pagepolish');
+  }
+  assert.equal(threads.t1.replies.at(-1).text, 'Aus "Drittens" wurde "Zweitens".');
+  assert.equal(threads.t2.replies.at(-1).text, 'Danke, nichts geändert.');
+  assert.match(await reviews.diff(anna, sent.id), /\+.*Zweitens/);
+
+  const publishing = reviews.publish(anna, sent.id);
+  assert.equal(publishing.phase, 'publishing');
+  const done = await roundDone(reviews, sent.id);
+  assert.equal(done.status, 'accepted', done.error);
+  assert.equal(remoteFile(app.bare, 'master'), EDITED);
+  assert.ok(!refs(app.bare).includes(`refs/heads/review/${sent.id}`));
+  assert.equal(fs.readFileSync(path.join(site.siteDir, SHEET), 'utf8'), EDITED, 'the live page shows the edit at once');
+  assert.equal(fs.existsSync(worktree(site, sent.id)), false);
+  for (const c of Object.values(commentsOf(app, 'live~sample'))) assert.equal(c.resolved, true);
+  assert.deepEqual(reviews.openFor('sample'), []);
+});
+
+test('second round from preview comments resumes the session', async (t) => {
+  const { app, reviews, fake } = await setup(t, { steps: [{ local: [SHEET, EDITED] }, say('## t1\nErledigt.\n## t2\nOk.')] });
+  const { id } = await reviews.sendSite(anna, 'sample');
+  assert.equal((await roundDone(reviews, id)).rounds[0].status, 'ready');
+
+  thread(app, id, 'p1', 'Bitte auch die Überschrift kürzen.');
+  const second = EDITED.replace('Stückliste (Beispiel)', 'Stückliste');
+  fake.setScript([{ local: [SHEET, second] }, say('## p1\nÜberschrift gekürzt.')]);
+  const sent = reviews.sendReview(anna, id);
+  assert.equal(sent.rounds[1].status, 'running');
+  const view = await roundDone(reviews, id);
+  assert.equal(view.rounds[1].status, 'ready', view.rounds[1].error);
+  assert.deepEqual(view.rounds[1].threads, ['p1']);
+  assert.equal(remoteFile(app.bare, `review/${id}`), second);
+
+  const events = fake.events();
+  const loads = events.filter((e) => e.event === 'session/load');
+  assert.equal(loads.length, 1);
+  assert.equal(loads[0].sessionId, 'fake-session-1');
+  const prompts = events.filter((e) => e.event === 'prompt');
+  assert.match(prompts[1].text, /## Earlier rounds[\s\S]*Round 1:\n## t1\nErledigt\./);
+  const p1 = commentsOf(app, id).p1;
+  assert.equal(p1.pagepolish.sentIn, `${id}/2`);
+  assert.equal(p1.replies.at(-1).text, 'Überschrift gekürzt.');
+  assert.throws(() => reviews.sendReview(anna, id), (e) => e.status === 409, 'nothing open is left to send');
+});
+
+test('dotfile change rejects the round and reopens its threads', async (t) => {
+  const { app, reviews, site } = await setup(t, { steps: [{ local: [SHEET, EDITED] }, { local: ['.htaccess', 'Deny from all'] }, say('## t1\nx\n## t2\ny')] });
+  const { id } = await reviews.sendSite(anna, 'sample');
+  const view = await roundDone(reviews, id);
+  assert.equal(view.rounds[0].status, 'rejected');
+  assert.match(view.rounds[0].error, /\.htaccess/);
+  assert.equal(view.rounds[0].commit, null);
+  assert.equal(fs.readFileSync(path.join(worktree(site, id), 'site', SHEET), 'utf8'), ORIGINAL);
+  assert.equal(fs.existsSync(path.join(worktree(site, id), 'site', '.htaccess')), false);
+  assert.ok(!refs(app.bare).includes(`refs/heads/review/${id}`));
+  for (const c of Object.values(commentsOf(app, 'live~sample'))) {
+    assert.equal(c.pagepolish.sentIn, null);
+    assert.deepEqual(c.replies, []);
+  }
+  assert.equal(app.comments.openThreads('live~sample').length, 2);
+  assert.throws(() => reviews.publish(anna, id), (e) => e.status === 409, 'no ready round');
+});
+
+test('risky addition carries a warning', async (t) => {
+  const risky = ORIGINAL.replace('</main>', '<script>alert(1)</script></main>');
+  const seen = [];
+  let answer = { verdict: 'refuse', reason: 'adds a script', error: null };
+  const reviewer = { review: async ({ changes }) => { seen.push(changes); return answer; } };
+  const { app, reviews } = await setup(t, { reviewer, steps: [{ local: [SHEET, risky] }, say('## t1\nx\n## t2\ny')] });
+  const { id } = await reviews.sendSite(anna, 'sample');
+  const view = await roundDone(reviews, id);
+  assert.equal(view.rounds[0].status, 'ready', 'risk on git sites is advisory');
+  assert.deepEqual(view.rounds[0].warnings, [
+    `adds or changes scripts, frames or event handlers in ${SHEET}`,
+    'reviewer: adds a script',
+  ]);
+  assert.equal(seen.length, 1);
+  assert.deepEqual(seen[0], [{ path: SHEET, before: ORIGINAL, after: risky }]);
+
+  // A reviewer that could not run is a warning of its own.
+  answer = { verdict: 'refuse', reason: 'the reviewer could not finish', error: 'boom' };
+  thread(app, 'live~sample', 't3', 'Noch etwas.', 'index.html');
+  const second = await reviews.sendSite(eve, 'sample');
+  const v2 = await roundDone(reviews, second.id);
+  assert.deepEqual(v2.rounds[0].warnings, [`adds or changes scripts, frames or event handlers in ${SHEET}`, 'reviewer could not check this round']);
+});
+
+test('discard reopens threads and deletes the branch', async (t) => {
+  const { app, reviews, site } = await setup(t, { steps: [{ local: [SHEET, EDITED] }, say('## t1\nx\n## t2\ny')] });
+  const { id } = await reviews.sendSite(anna, 'sample');
+  assert.equal((await roundDone(reviews, id)).rounds[0].status, 'ready');
+  assert.ok(refs(app.bare).includes(`refs/heads/review/${id}`));
+  await assert.rejects(reviews.discard(ben, id), (e) => e.status === 403);
+
+  const view = await reviews.discard(anna, id);
+  assert.equal(view.status, 'discarded');
+  assert.ok(!refs(app.bare).includes(`refs/heads/review/${id}`));
+  assert.equal(fs.existsSync(worktree(site, id)), false);
+  for (const c of Object.values(commentsOf(app, 'live~sample'))) {
+    assert.equal(c.pagepolish.sentIn, null);
+    assert.equal(c.resolved, false);
+  }
+  assert.equal(app.comments.openThreads('live~sample').length, 2);
+  assert.equal(remoteFile(app.bare, 'master'), ORIGINAL);
+  await assert.rejects(reviews.discard(anna, id), (e) => e.status === 409);
+});
+
+test('two parallel sendSite calls: one review, one 409, no thread twice', async (t) => {
+  const { app, reviews } = await setup(t, { steps: [say('## t1\nx\n## t2\ny')] });
+  const [a, b] = await Promise.allSettled([reviews.sendSite(anna, 'sample'), reviews.sendSite(eve, 'sample')]);
+  assert.equal([a, b].filter((r) => r.status === 'fulfilled').length, 1);
+  assert.equal([a, b].find((r) => r.status === 'rejected').reason.status, 409);
+  const { id } = [a, b].find((r) => r.status === 'fulfilled').value;
+  await reviews.idle();
+  assert.equal(reviews.openFor('sample').length, 1);
+  assert.deepEqual(app.state.list('reviews'), [`${id}.json`]);
+  for (const c of Object.values(commentsOf(app, 'live~sample'))) assert.equal(c.pagepolish.sentIn, `${id}/1`);
+  assert.equal(reviews.get(id).rounds[0].status, 'no-changes');
+});
+
+test('send needs edit, an open thread and a known site', async (t) => {
+  const { reviews } = await setup(t, { steps: [say('ok')] });
+  await assert.rejects(reviews.sendSite(ben, 'sample'), (e) => e.status === 403);
+  await assert.rejects(reviews.sendSite(anna, 'nope'), (e) => e.status === 404);
+  const { id } = await reviews.sendSite(anna, 'sample');
+  await assert.rejects(reviews.sendSite(anna, 'sample'), (e) => e.status === 409);
+  assert.throws(() => reviews.publish(anna, id), (e) => e.status === 409, 'a round is running');
+  await reviews.idle();
+  assert.equal(reviews.canSee(ben, reviews.get(id)), false);
+  assert.equal(reviews.canSee({ ...ben, id: 'anna' }, reviews.get(id)), true);
+});
+
+test('without an agent user and without the unsafe flag the round fails', async (t) => {
+  const { app, reviews } = await setup(t, { unsafeSameUser: false, steps: [{ local: [SHEET, EDITED] }] });
+  const { id } = await reviews.sendSite(anna, 'sample');
+  const view = await roundDone(reviews, id);
+  assert.equal(view.rounds[0].status, 'failed');
+  assert.equal(view.rounds[0].error, 'agent user not available');
+  for (const c of Object.values(commentsOf(app, 'live~sample'))) assert.equal(c.pagepolish.sentIn, null);
+  assert.ok(!refs(app.bare).includes(`refs/heads/review/${id}`));
+});
+
+test('an agent that does not end its turn fails the round; nothing is applied', async (t) => {
+  const { app, reviews, site } = await setup(t, { timeLimit: 1, steps: [{ local: [SHEET, EDITED] }, { sleep: 10000 }] });
+  const { id } = await reviews.sendSite(anna, 'sample');
+  const view = await roundDone(reviews, id);
+  assert.equal(view.rounds[0].status, 'failed');
+  assert.match(view.rounds[0].error, /time limit/);
+  assert.equal(fs.readFileSync(path.join(worktree(site, id), 'site', SHEET), 'utf8'), ORIGINAL);
+  for (const c of Object.values(commentsOf(app, 'live~sample'))) assert.equal(c.pagepolish.sentIn, null);
+});
+
+test('recover after a crash mid-round marks it failed and reopens its threads', async (t) => {
+  // An agent queue that never gets to the round: the server "dies" during it.
+  const stuck = { ready: true, reason: null, exclusive: () => new Promise(() => {}) };
+  const { app, reviews, site, fake, logs } = await setup(t, { agent: stuck });
+  const { id } = await reviews.sendSite(anna, 'sample');
+  fs.writeFileSync(path.join(worktree(site, id), 'site', SHEET), 'half written');
+  const other = await reviews.sendSite(eve, 'sample').catch((e) => e);
+  assert.equal(other.status, 409);
+
+  // A second review that was publishing when the server stopped.
+  thread(app, 'live~sample', 't3', 'Noch etwas.', 'index.html');
+  const { id: id2 } = await reviews.sendSite(eve, 'sample');
+  const record = app.state.readJson(`reviews/${id2}.json`);
+  app.state.writeJson(`reviews/${id2}.json`, { ...record, running: false, queued: false, publishing: true, rounds: [] });
+
+  const restarted = new Reviews({ sites: app.sites, state: app.state, comments: app.comments, agent: runner(fake.settings), reviewer: allow, log: (m) => logs.push(m) });
+  await restarted.recover();
+  const view = restarted.view(restarted.get(id));
+  assert.equal(view.phase, 'failed');
+  assert.equal(view.rounds[0].status, 'failed');
+  assert.equal(view.rounds[0].error, 'server restarted during the round');
+  assert.ok(view.rounds[0].finishedAt);
+  assert.equal(fs.readFileSync(path.join(worktree(site, id), 'site', SHEET), 'utf8'), ORIGINAL);
+  for (const c of Object.values(commentsOf(app, 'live~sample'))) assert.equal(c.pagepolish.sentIn, null);
+  const v2 = restarted.view(restarted.get(id2));
+  assert.equal(v2.status, 'open');
+  assert.equal(v2.phase, 'new');
+  assert.match(v2.notice, /restarted while publishing/);
+});
+
+// ---- over HTTP ----
+
+async function signIn(app, sub, groups) {
+  app.provider.setUser({ sub, name: sub[0].toUpperCase() + sub.slice(1), email: `${sub}@example.com`, groups });
+  const b = app.browser();
+  assert.equal((await b.follow('/sample/')).status, 200);
+  const { token } = JSON.parse(Buffer.from(b.jar.get('pagepolish_session').split('.')[0], 'base64url').toString('utf8'));
+  return { b, token };
+}
+
+function call(app, who, method, url, { origin = app.env.origin, token = who.token } = {}) {
+  const headers = { cookie: who.b.cookie() };
+  if (method !== 'GET') headers.Origin = origin;
+  if (token) headers.Authorization = `Bearer ${token}`;
+  return fetch(new URL(url, app.base), { method, headers, redirect: 'manual' });
+}
+
+test('HTTP: send, review, diff, preview, api/me, Annotate scope, publish', async (t) => {
+  const { app, reviews } = await setup(t, { steps: [{ local: [SHEET, EDITED] }, say('## t1\nx\n## t2\ny')] });
+  const lead = await signIn(app, 'anna', ['pages', 'leads']);
+  const viewer = await signIn(app, 'ben', ['pages']);
+
+  assert.equal((await call(app, viewer, 'POST', '/_pagepolish/api/sites/sample/send')).status, 403);
+  assert.equal((await call(app, lead, 'POST', '/_pagepolish/api/sites/sample/send', { origin: 'http://evil.example' })).status, 403);
+  assert.equal((await call(app, lead, 'POST', '/_pagepolish/api/sites/sample/send', { token: null })).status, 401);
+  const res = await call(app, lead, 'POST', '/_pagepolish/api/sites/sample/send');
+  assert.equal(res.status, 200);
+  const { id, rounds } = await res.json();
+  assert.equal(rounds[0].status, 'running');
+  await reviews.idle();
+
+  const got = await call(app, lead, 'GET', `/_pagepolish/api/reviews/${id}`);
+  assert.equal(got.status, 200);
+  assert.equal((await got.json()).rounds[0].status, 'ready');
+  assert.equal((await call(app, viewer, 'GET', `/_pagepolish/api/reviews/${id}`)).status, 404, 'only the requester and editors see a review');
+  assert.equal((await call(app, lead, 'GET', '/_pagepolish/api/reviews/0123456789')).status, 404);
+  const diff = await call(app, lead, 'GET', `/_pagepolish/api/reviews/${id}/diff`);
+  assert.equal(diff.status, 200);
+  assert.match(await diff.text(), /\+.*Zweitens/);
+
+  const preview = await call(app, lead, 'GET', `/_pagepolish/preview/${id}${SHEET_URL}`);
+  assert.equal(preview.status, 200);
+  assert.equal(preview.headers.get('cache-control'), 'no-store');
+  const html = await preview.text();
+  assert.match(html, /Zweitens/);
+  assert.match(html, /<script src="\/_pagepolish\/bar\.js" defer><\/script>/);
+  assert.doesNotMatch(html, /cdn\.jsdelivr\.net/);
+  assert.equal((await call(app, lead, 'GET', `/_pagepolish/preview/${id}/`)).status, 200);
+  assert.equal((await call(app, lead, 'GET', `/_pagepolish/preview/${id}`)).headers.get('location'), `/_pagepolish/preview/${id}/`);
+  assert.equal((await call(app, lead, 'GET', `/_pagepolish/preview/${id}/.git/config`)).status, 404);
+  assert.equal((await call(app, lead, 'GET', `/_pagepolish/preview/${id}/nope.html`)).status, 404);
+  assert.equal((await call(app, viewer, 'GET', `/_pagepolish/preview/${id}${SHEET_URL}`)).status, 404);
+
+  const me = await (await call(app, lead, 'GET', `/_pagepolish/api/me?path=${encodeURIComponent(`/_pagepolish/preview/${id}${SHEET_URL}`)}`)).json();
+  assert.deepEqual(me.context, { kind: 'preview', site: 'sample', scope: id, page: SHEET, live: `/sample${SHEET_URL}`, openThreads: 0 });
+  const meViewer = await (await call(app, viewer, 'GET', `/_pagepolish/api/me?path=${encodeURIComponent(`/_pagepolish/preview/${id}${SHEET_URL}`)}`)).json();
+  assert.equal(meViewer.context, null);
+
+  const scopeUrl = `/_pagepolish/api/v1/annotate/reviews/${id}/comments?page=${encodeURIComponent(SHEET)}`;
+  assert.equal((await call(app, lead, 'GET', scopeUrl)).status, 200);
+  assert.equal((await call(app, viewer, 'GET', scopeUrl)).status, 404);
+
+  assert.equal((await call(app, viewer, 'POST', `/_pagepolish/api/reviews/${id}/publish`)).status, 403);
+  assert.equal((await call(app, lead, 'POST', `/_pagepolish/api/reviews/${id}/send`)).status, 409, 'no open preview thread');
+  const published = await call(app, lead, 'POST', `/_pagepolish/api/reviews/${id}/publish`);
+  assert.equal(published.status, 200);
+  assert.equal((await published.json()).phase, 'publishing');
+  await reviews.idle();
+  const closed = await call(app, lead, 'GET', `/_pagepolish/preview/${id}${SHEET_URL}`);
+  assert.equal(closed.status, 302);
+  assert.equal(closed.headers.get('location'), `/sample${SHEET_URL}`);
+  assert.equal((await call(app, lead, 'POST', `/_pagepolish/api/reviews/${id}/discard`)).status, 409);
+});

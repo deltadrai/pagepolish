@@ -208,7 +208,9 @@ export function rawGet(base, rawPath, headers = {}) {
 //   dav             files of the WebDAV folder; adds [folder] to the settings
 //   webdavPassword  what the server is told is the WebDAV password
 //   cacheSeconds    PAGEPOLISH_FOLDER_CACHE_SECONDS
-export async function startApp(t, { groups = ['pages'], toml, siteGit, dav: davFiles, webdavPassword, cacheSeconds } = {}) {
+//   extend          ({ sites, state, comments, serverDir, settings }) => more of
+//                   the handler's context (e.g. reviews); returned as `extra`
+export async function startApp(t, { groups = ['pages'], toml, siteGit, dav: davFiles, webdavPassword, cacheSeconds, extend } = {}) {
   const root = tmpDir('bare-');
   const bare = bareRepo('sample', readTree(FIXTURE), { branch: 'master', root });
   const gitServer = await gitHttpServer(root);
@@ -270,6 +272,7 @@ git = "${siteGit ?? `${gitServer.url}/sample.git`}"
   fs.mkdirSync(path.join(stateDir, '.git'), { recursive: true });
   const state = new StateRepo({ url: 'unused', dir: stateDir, pushSeconds: 3600 });
   const comments = new Comments(state);
-  handler = createHandler({ env, settings: () => settings, key, oidc, sites, state, comments, webdav: () => webdav, log: (m) => logs.push(m) });
-  return { base, bare, sites, serverDir, settings, provider, logs, env, gitServer, dav, webdav, state, comments, browser: () => browser(base) };
+  const extra = (await extend?.({ sites, state, comments, serverDir, settings })) ?? {};
+  handler = createHandler({ env, settings: () => settings, key, oidc, sites, state, comments, webdav: () => webdav, log: (m) => logs.push(m), ...extra });
+  return { base, bare, sites, serverDir, settings, provider, logs, env, gitServer, dav, webdav, state, comments, extra, browser: () => browser(base) };
 }

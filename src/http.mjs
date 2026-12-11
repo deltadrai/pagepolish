@@ -7,6 +7,10 @@
 //   /_pagepolish/api/…            JSON API (401 without a session)
 //   /_pagepolish/api/me?path=…    the user and the discussion of that page
 //   /_pagepolish/api/v1/annotate/reviews/<scope>/…   Annotate's comment sync
+//   /_pagepolish/api/sites/<site>/send          POST: send the open threads
+//   /_pagepolish/api/reviews/<id>[/diff]        a review, its diff
+//   /_pagepolish/api/reviews/<id>/send|publish|discard   POST
+//   /_pagepolish/preview/<id>/<path>            an open review's site folder
 //   /                             the sites the user may view
 //   /<site>/<path>                the live site, with the bar injected
 //   any other path                the WebDAV folder, if one is configured
@@ -14,6 +18,7 @@ import crypto from 'node:crypto';
 import path from 'node:path';
 import { handleAnnotate } from './annotate-api.mjs';
 import { clearLoginCookie } from './oidc.mjs';
+import { ReviewError } from './reviews.mjs';
 import { BASE_HEADERS, isHtml, resolveFile, sendBuffer, sendFile } from './serve.mjs';
 import { bearerMatches, clearSessionCookie, readSession, rolesFor, sessionCookie } from './session.mjs';
 import { WebDavError } from './webdav.mjs';
@@ -188,26 +193,44 @@ export function createHandler(ctx) {
     return true;
   }
 
+  // A review the user may see, or null.
+  function visibleReview(user, id) {
+    const review = ctx.reviews?.get(id);
+    return review && ctx.reviews.canSee(user, review) ? review : null;
+  }
+  const canSeeReview = ctx.canSeeReview ?? ((user, id) => Boolean(visibleReview(user, id)));
+
   // Whether an Annotate scope exists for this user: a configured site's live
-  // pages, the folder if there is one, and (Task 11) reviews they can see.
+  // pages, the folder if there is one, and reviews they can see.
   function canUseScope(user, scope) {
     const settings = ctx.settings();
     if (scope.startsWith('live~')) return settings.sites.some((s) => s.name === scope.slice('live~'.length));
     if (scope === 'folder') return Boolean(settings.folder);
-    return ctx.canSeeReview?.(user, scope) ?? false;
+    return canSeeReview(user, scope);
   }
 
   // Where the discussion of the page at `pathname` (raw, as the browser has
-  // it) lives: a git site's live pages or the folder. Pages are decoded paths
-  // relative to the site or folder root; a directory means its index.html.
-  // Null for a path that is neither; a status for a bad path.
-  function pageContext(pathname) {
+  // it) lives: a git site's live pages, a review's preview or the folder.
+  // Pages are decoded paths relative to the site or folder root; a directory
+  // means its index.html. `live` is the page's live URL. Null for a path that
+  // is none of these; a status for a bad path.
+  function pageContext(pathname, user) {
     if (typeof pathname !== 'string' || !pathname.startsWith('/')) return { status: 400 };
     const parsed = pathSegments(pathname);
     if (parsed.status) return parsed;
     const { segments } = parsed;
     const pageOf = (parts) => (!parts.length || parts[parts.length - 1] === '' ? [...parts.slice(0, -1), 'index.html'] : parts).join('/');
     const live = `/${segments.map(encodeURIComponent).join('/')}`;
+    if (segments[0] === '_pagepolish' && segments[1] === 'preview') {
+      const review = segments.length > 3 && visibleReview(user, segments[2]);
+      if (!review) return { context: null };
+      const rest = segments.slice(3);
+      return {
+        context: {
+          kind: 'preview', site: review.site, scope: review.id, page: pageOf(rest), live: `/${[review.site, ...rest].map(encodeURIComponent).join('/')}`,
+        },
+      };
+    }
     if (sites.get(segments[0])) {
       return { context: { kind: 'site', site: segments[0], scope: `live~${segments[0]}`, page: pageOf(segments.slice(1)), live } };
     }
@@ -218,7 +241,7 @@ export function createHandler(ctx) {
   // GET /_pagepolish/api/me?path=<pathname>: what the bar needs. The bearer
   // token is not required here; this is how the bar gets it.
   function me(res, user, url) {
-    const { status, context } = pageContext(url.searchParams.get('path'));
+    const { status, context } = pageContext(url.searchParams.get('path'), user);
     if (status) return json(res, status, { error: status === 400 ? 'Bad path' : 'Not found' });
     if (context) context.openThreads = user.roles.edit ? ctx.comments.openThreads(context.scope).length : 0;
     json(res, 200, { user: { id: user.id, name: user.name, roles: user.roles }, token: user.token, context });
@@ -233,13 +256,77 @@ export function createHandler(ctx) {
     return handleAnnotate(req, res, { user, comments: ctx.comments, scope, sub, canUseScope });
   }
 
+  // The review API under /_pagepolish/api/: sites/<site>/send and
+  // reviews/<id>[/<action>]. False, having sent nothing, for other paths.
+  async function reviewApi(req, res, user, method, pathname) {
+    const parsed = pathSegments(pathname);
+    const { reviews } = ctx;
+    if (parsed.status || !reviews) return false;
+    const [, , kind, name, action, ...extra] = parsed.segments;
+    if (extra.length || !name) return false;
+    let run = null;
+    if (kind === 'sites' && action === 'send' && method === 'POST') {
+      run = () => reviews.sendSite(user, name);
+    } else if (kind === 'reviews' && method === 'GET' && (action === undefined || action === 'diff')) {
+      run = async () => {
+        if (action === 'diff') return reviews.diff(user, name);
+        const review = visibleReview(user, name);
+        if (!review) throw new ReviewError(404, 'Unknown review');
+        return reviews.view(review);
+      };
+    } else if (kind === 'reviews' && method === 'POST' && ['send', 'publish', 'discard'].includes(action)) {
+      run = async () => {
+        if (action === 'send') return reviews.sendReview(user, name);
+        if (action === 'publish') return reviews.publish(user, name);
+        return reviews.discard(user, name);
+      };
+    }
+    if (!run) return false;
+    if (!req.readableEnded) req.resume();
+    try {
+      const result = await run();
+      if (typeof result === 'string') send(res, 200, result, { 'Content-Type': 'text/plain; charset=utf-8', ...NO_STORE });
+      else json(res, 200, result);
+    } catch (error) {
+      if (!(error instanceof ReviewError)) throw error;
+      json(res, error.status, { error: error.message });
+    }
+    return true;
+  }
+
+  // /_pagepolish/preview/<id>/<path>: an open review's site folder as the
+  // live site would serve it, never cached. A closed review sends the
+  // browser to the live page.
+  async function preview(req, res, url, pathname, user, [, , id, ...rest]) {
+    const review = visibleReview(user, id);
+    if (!review) return text(res, 404, 'Not found');
+    if (rest.length === 0) return redirect(res, 301, `${pathname}/${url.search}`);
+    if (review.status !== 'open') return redirect(res, 302, `/${[review.site, ...rest].map(encodeURIComponent).join('/')}`);
+    const root = ctx.reviews.previewDir(review);
+    if (!root) return text(res, 503, 'This site is temporarily unavailable.');
+    const isDir = rest[rest.length - 1] === '';
+    const rel = (isDir ? [...rest.slice(0, -1), 'index.html'] : rest).join('/');
+    const file = resolveFile(root, rel);
+    if (!file) {
+      const dir = !isDir && resolveFile(root, `${rel}/index.html`);
+      return dir ? redirect(res, 301, `${pathname}/${url.search}`) : text(res, 404, 'Not found');
+    }
+    try {
+      await sendFile(req, res, file, { html: isHtml(file), cache: 'no-store' });
+    } catch (error) {
+      if (error.code === 'ENOENT') return text(res, 404, 'Not found');
+      throw error;
+    }
+  }
+
   // Everything below "/" that is not the app: a git site (whose name shadows a
   // folder of the same name), else the folder, else the site list or a 404.
-  async function content(req, res, url, pathname) {
+  async function content(req, res, url, pathname, user) {
     const parsed = pathSegments(pathname);
     if (parsed.status) return text(res, parsed.status, parsed.status === 400 ? 'Bad path' : 'Not found');
     const { segments } = parsed;
     if (sites.get(segments[0])) return site(req, res, url, pathname, segments);
+    if (segments[0] === '_pagepolish' && segments[1] === 'preview' && segments.length > 2) return preview(req, res, url, pathname, user, segments);
     if (segments[0] === '_pagepolish') return text(res, 404, 'Not found');
     const webdav = ctx.webdav?.();
     if (webdav && await folder(req, res, url, pathname, segments, webdav) !== false) return;
@@ -265,6 +352,7 @@ export function createHandler(ctx) {
         const user = guard(req, res, ctx);
         if (!user) return;
         if (pathname.startsWith(ANNOTATE)) return await annotate(req, res, user, pathname);
+        if (pathname.startsWith(API) && await reviewApi(req, res, user, method, pathname)) return;
         return text(res, 405, 'Method not allowed');
       }
 
@@ -284,8 +372,11 @@ export function createHandler(ctx) {
       if (script) return await sendFile(req, res, script, { html: false });
       if (pathname === `${API}me`) return me(res, user, url);
       if (pathname.startsWith(ANNOTATE)) return await annotate(req, res, user, pathname);
-      if (pathname.startsWith(API)) return json(res, 404, { error: 'Not found' });
-      return await content(req, res, url, pathname);
+      if (pathname.startsWith(API)) {
+        if (await reviewApi(req, res, user, method, pathname)) return;
+        return json(res, 404, { error: 'Not found' });
+      }
+      return await content(req, res, url, pathname, user);
     } catch (error) {
       log(`${method} ${pathname} failed: ${error.stack ?? error}`);
       if (!res.headersSent) text(res, 500, 'Internal error');

@@ -68,22 +68,22 @@ export function stripAnnotate(html) {
 
 // A response from memory: HTML gets the page rewriting (and is always
 // text/html), anything else goes out as `type`.
-export function sendBuffer(req, res, body, { html, type }) {
+export function sendBuffer(req, res, body, { html, type, cache = 'no-cache' }) {
   if (html) {
     body = Buffer.from(injectBar(stripAnnotate(body.toString('utf8'))));
     type = TYPES['.html'];
   }
-  res.writeHead(200, { ...BASE_HEADERS, 'Content-Type': type, 'Content-Length': body.length, 'Cache-Control': 'no-cache' });
+  res.writeHead(200, { ...BASE_HEADERS, 'Content-Type': type, 'Content-Length': body.length, 'Cache-Control': cache });
   res.end(req.method === 'HEAD' ? undefined : body);
 }
 
 // ENOENT (the file vanished since resolveFile, e.g. during a sync) is thrown
 // for the caller to turn into a 404.
-export async function sendFile(req, res, abs, { html }) {
-  if (html) return sendBuffer(req, res, await fsp.readFile(abs), { html });
+export async function sendFile(req, res, abs, { html, cache = 'no-cache' }) {
+  if (html) return sendBuffer(req, res, await fsp.readFile(abs), { html, cache });
   const { size } = await fsp.stat(abs);
   const type = TYPES[path.extname(abs).toLowerCase()] ?? 'application/octet-stream';
-  res.writeHead(200, { ...BASE_HEADERS, 'Content-Type': type, 'Content-Length': size, 'Cache-Control': 'no-cache' });
+  res.writeHead(200, { ...BASE_HEADERS, 'Content-Type': type, 'Content-Length': size, 'Cache-Control': cache });
   if (req.method === 'HEAD') {
     res.end();
     return;
