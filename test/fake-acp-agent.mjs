@@ -10,9 +10,11 @@
 //   { permission: { kind, path } }  announce the tool call, ask the client
 //                                   with all its details; logs the outcome.
 //                                   announceOnly: ask with the toolCallId only,
-//                                   as Vibe does; moveTo: a tool_call_update
-//                                   changes the location before asking;
-//                                   silent: never announce it
+//                                   as Vibe does; moveTo / kindTo: a
+//                                   tool_call_update changes the location /
+//                                   kind before asking; silent: never
+//                                   announce it; announceIn: announce it under
+//                                   another sessionId
 //   { read: path }                  send fs/read_text_file; logs the outcome
 //   { write: [path, content] }      send fs/write_text_file; logs the outcome
 //                                   (pagepolish answers both with -32601)
@@ -63,13 +65,14 @@ async function runStep(sessionId, step) {
   } else if (step.sleep !== undefined) {
     await sleep(step.sleep);
   } else if (step.permission) {
-    const { kind, path: p, announceOnly, moveTo, silent } = step.permission;
+    const { kind, path: p, announceOnly, moveTo, kindTo, silent, announceIn } = step.permission;
     const toolCall = { toolCallId: `call-${nextId}`, kind, title: `${kind} ${p ?? ''}`.trim(), status: 'pending' };
     if (p) toolCall.locations = [{ path: p }];
     // Real agents announce the tool call before asking about it.
-    if (!silent) send({ method: 'session/update', params: { sessionId, update: { sessionUpdate: 'tool_call', ...toolCall } } });
-    if (moveTo) {
-      send({ method: 'session/update', params: { sessionId, update: { sessionUpdate: 'tool_call_update', toolCallId: toolCall.toolCallId, locations: [{ path: moveTo }] } } });
+    if (!silent) send({ method: 'session/update', params: { sessionId: announceIn ?? sessionId, update: { sessionUpdate: 'tool_call', ...toolCall } } });
+    if (moveTo || kindTo) {
+      const update = { sessionUpdate: 'tool_call_update', toolCallId: toolCall.toolCallId, ...(moveTo && { locations: [{ path: moveTo }] }), ...(kindTo && { kind: kindTo }) };
+      send({ method: 'session/update', params: { sessionId, update } });
     }
     const asked = announceOnly ? { toolCallId: toolCall.toolCallId } : toolCall;
     const reply = await ask('session/request_permission', { sessionId, toolCall: asked, options: OPTIONS });

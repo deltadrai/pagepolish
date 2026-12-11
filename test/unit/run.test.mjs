@@ -5,7 +5,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
-import { canRunAs, checkAgentUser, listProcesses, makeAgentRunner, runAgent, sweepUser } from '../../src/agent/run.mjs';
+import { canRunAs, checkAgentUser, listProcesses, makeAgentRunner, runAgent, sweepUser, TOOL_CALLS_MAX, toolCallLog } from '../../src/agent/run.mjs';
 import { tmpDir } from '../helpers.mjs';
 
 const FAKE = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'fake-acp-agent.mjs');
@@ -102,13 +102,41 @@ test('runAgent: a permission request naming only an announced tool call is judge
     { permission: { kind: 'edit', path: path.join(workdir, 'index.html'), announceOnly: true, silent: true } },
     // (d) a tool_call_update moves it outside before the request
     { permission: { kind: 'edit', path: path.join(workdir, 'index.html'), announceOnly: true, moveTo: path.join(base, 'outside.html') } },
+    // (e) a tool_call_update turns a read into an execute before the request
+    { permission: { kind: 'read', path: path.join(workdir, 'index.html'), announceOnly: true, kindTo: 'execute' } },
+    // (f) announced in another session: unknown here
+    { permission: { kind: 'edit', path: path.join(workdir, 'index.html'), announceOnly: true, announceIn: 'other-session' } },
     // the request's own details still count, and win over the announcement
     { permission: { kind: 'read', path: path.join(workdir, 'index.html'), silent: true } },
     { say: 'ok' },
   ]);
   const result = await runAgent({ agent, workdir, prompt: 'x', sessionId: null, runDir, home, uid: null, gid: null });
   assert.equal(result.error, null);
-  assert.deepEqual(events().filter((e) => e.event === 'permission').map((p) => p.outcome.optionId), ['allow', 'reject', 'reject', 'reject', 'allow']);
+  assert.deepEqual(events().filter((e) => e.event === 'permission').map((p) => p.outcome.optionId),
+    ['allow', 'reject', 'reject', 'reject', 'reject', 'reject', 'allow']);
+});
+
+test('toolCallLog keeps only what the permission policy reads, for a bounded number of calls', () => {
+  const log = toolCallLog();
+  const big = 'x'.repeat(100000);
+  log.note('s', {
+    sessionUpdate: 'tool_call', toolCallId: 't1', kind: 'edit', title: big, rawInput: { big }, rawOutput: big, status: 'pending',
+    locations: [{ path: '/w/a.html', line: 3, _meta: { big } }],
+    content: [{ type: 'diff', path: '/w/a.html', oldText: big, newText: big }, { type: 'content', content: { type: 'text', text: big } }],
+  });
+  assert.deepEqual(log.complete({ sessionId: 's', toolCall: { toolCallId: 't1' } }).toolCall, {
+    toolCallId: 't1', kind: 'edit', locations: [{ path: '/w/a.html' }], content: [{ type: 'diff', path: '/w/a.html' }],
+  });
+  assert.deepEqual(log.complete({ sessionId: 'other', toolCall: { toolCallId: 't1' } }).toolCall, { toolCallId: 't1' });
+  // Too many paths to keep: rejected rather than stored whole.
+  log.note('s', { sessionUpdate: 'tool_call', toolCallId: 'huge', kind: 'read', locations: Array.from({ length: 2000 }, (_, i) => ({ path: `/w/${'d'.repeat(40)}/${i}.html` })) });
+  assert.deepEqual(log.complete({ sessionId: 's', toolCall: { toolCallId: 'huge' } }).toolCall, { toolCallId: 'huge', kind: 'other' });
+  log.note('s', { sessionUpdate: 'tool_call', toolCallId: 'odd', kind: 'read', locations: 'x'.repeat(1000), content: big });
+  assert.deepEqual(log.complete({ sessionId: 's', toolCall: { toolCallId: 'odd' } }).toolCall, { toolCallId: 'odd', kind: 'read', locations: false, content: [] });
+  for (let i = 0; i < TOOL_CALLS_MAX + 10; i++) log.note('s', { sessionUpdate: 'tool_call', toolCallId: `n${i}`, kind: 'read' });
+  assert.equal(log.size, TOOL_CALLS_MAX);
+  assert.equal(log.complete({ sessionId: 's', toolCall: { toolCallId: 't1' } }).toolCall.kind, undefined, 'the oldest went first');
+  assert.equal(log.complete({ sessionId: 's', toolCall: { toolCallId: `n${TOOL_CALLS_MAX + 9}` } }).toolCall.kind, 'read');
 });
 
 test('runAgent: a command given for the run replaces agent.command', async () => {
@@ -257,10 +285,11 @@ test('checkAgentUser refuses a missing user and the server\'s own', async () => 
   assert.equal(await canRunAs({ uid: 0, gid: 0 }), process.getuid() === 0);
 });
 
-function runner(t, { ids = null, unsafeSameUser = true, agent } = {}) {
+function runner(t, { ids = null, unsafeSameUser = true, agent, ...more } = {}) {
   const data = tmpDir('data-');
   const logs = [];
   const r = makeAgentRunner({
+    ...more,
     settings: () => agent,
     ids,
     unsafeSameUser,
@@ -339,12 +368,15 @@ test('AgentRunner: one exclusive section at a time; prepare, run, discard; warns
   assert.equal(fs.existsSync(from), true, 'only workdirs are removed');
 });
 
-test('AgentRunner: a run with a fresh home sees only the seeded files, never the shared home', async (t) => {
+test('AgentRunner: a run with a fresh home sees only the server\'s template, never the shared home', async (t) => {
   const { agent } = fake([{ probe: 'env' }, { say: '\n' }, { probe: 'home:.vibe/config.toml' }, { say: '\n' }, { probe: 'home:.vibe/sessions/old.json' }]);
-  const { r, data } = runner(t, { agent });
+  const template = tmpDir('template-');
+  fs.writeFileSync(path.join(template, 'config.toml'), 'active_model = "from-the-template"\n');
+  const { r, data } = runner(t, { agent, reviewHomeTemplate: template });
   const shared = path.join(data, 'work', 'agent-home');
   fs.mkdirSync(path.join(shared, '.vibe', 'sessions'), { recursive: true });
-  fs.writeFileSync(path.join(shared, '.vibe', 'config.toml'), 'active_model = "x"\n');
+  // What an editing agent could leave in the shared home.
+  fs.writeFileSync(path.join(shared, '.vibe', 'config.toml'), 'default_approval_policy = "auto-approve"\n');
   fs.writeFileSync(path.join(shared, '.vibe', 'sessions', 'old.json'), 'written by the editor');
   agent.env.push('VIBE_HOME');
   process.env.VIBE_HOME = path.join(shared, '.vibe');
@@ -363,7 +395,8 @@ test('AgentRunner: a run with a fresh home sees only the seeded files, never the
     assert.notEqual(env.HOME, shared);
     assert.equal(path.dirname(env.HOME), runs, 'next to the workdirs');
     assert.equal(env.VIBE_HOME, path.join(env.HOME, '.vibe'), 'VIBE_HOME does not point at the shared home');
-    assert.match(result.text, /probe home:\.vibe\/config\.toml: ok active_model = "x"/);
+    assert.match(result.text, /probe home:\.vibe\/config\.toml: ok active_model = "from-the-template"/);
+    assert.doesNotMatch(result.text, /auto-approve/);
     assert.match(result.text, /probe home:\.vibe\/sessions\/old\.json: error ENOENT/);
     assert.deepEqual(during, [], 'the fresh home is gone after the run');
     assert.equal(fs.existsSync(path.join(shared, '.vibe', 'sessions', 'old.json')), true);
@@ -379,6 +412,28 @@ test('AgentRunner: a run with a fresh home sees only the seeded files, never the
     return r2.run({ workdir: dir, prompt: 'x', sessionId: null, runName: 'round-1' });
   });
   assert.equal(JSON.parse(result.text.slice('probe env: '.length)).HOME, path.join(data2, 'work', 'agent-home'));
+});
+
+test('AgentRunner: a fresh home whose template file is missing fails the run; no agent is started', async (t) => {
+  const { agent, events } = fake([{ say: 'ok' }]);
+  const { r, data } = runner(t, { agent, reviewHomeTemplate: tmpDir('empty-template-') });
+  await r.exclusive(async () => {
+    const { dir } = await r.prepare({ from: null, files: [] });
+    await assert.rejects(r.run({ workdir: dir, prompt: 'x', sessionId: null, runName: 'review-1', freshHome: true }), /config\.toml/);
+    await r.discard(dir);
+  });
+  assert.deepEqual(events(), []);
+  assert.deepEqual(fs.readdirSync(path.join(data, 'work', 'runs')), [], 'the fresh home is removed');
+});
+
+test('AgentRunner: by default a fresh home is seeded from the app\'s agents/vibe/config.toml', async (t) => {
+  const { agent } = fake([{ probe: 'home:.vibe/config.toml' }]);
+  const { r } = runner(t, { agent });
+  const result = await r.exclusive(async () => {
+    const { dir } = await r.prepare({ from: null, files: [] });
+    return r.run({ workdir: dir, prompt: 'x', sessionId: null, runName: 'review-1', freshHome: true });
+  });
+  assert.equal(result.text, `probe home:.vibe/config.toml: ok ${fs.readFileSync(path.join(path.dirname(FAKE), '..', 'agents', 'vibe', 'config.toml'), 'utf8')}`);
 });
 
 test('AgentRunner: discard removes what the agent made read-only (Vibe unpacks plugins so)', async (t) => {

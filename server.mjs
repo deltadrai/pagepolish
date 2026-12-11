@@ -94,6 +94,7 @@ const agent = makeAgentRunner({
   home: path.join(workDir, 'agent-home'),
   workBase: path.join(workDir, 'runs'),
   runsDir: path.join(serverDir, 'runs'),
+  ...(env.reviewHomeTemplate && { reviewHomeTemplate: path.resolve(env.reviewHomeTemplate) }),
   log,
 });
 const reviewer = makeChangeReviewer({ agent, settings: () => settings });

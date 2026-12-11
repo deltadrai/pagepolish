@@ -101,7 +101,7 @@ test('parseVerdict reads only the last non-empty line', () => {
 });
 
 // A runner with the fake agent and settings the test can change.
-function setup({ steps, review = {}, agentCommand } = {}) {
+function setup({ steps, review = {}, agentCommand, reviewHomeTemplate } = {}) {
   const dir = tmpDir('review-');
   const script = path.join(dir, 'script.json');
   const logFile = path.join(dir, 'log.ndjson');
@@ -120,6 +120,7 @@ function setup({ steps, review = {}, agentCommand } = {}) {
     home: path.join(data, 'work', 'agent-home'),
     workBase: path.join(data, 'work', 'runs'),
     runsDir: path.join(data, 'server', 'runs'),
+    ...(reviewHomeTemplate && { reviewHomeTemplate }),
     log: () => {},
   });
   const reviewer = makeChangeReviewer({ agent, settings: () => settings });
@@ -161,6 +162,14 @@ test('makeChangeReviewer: the reviewer gets a fresh home, not the shared one', a
   assert.equal((await review(CHANGE)).verdict, 'allow');
   assert.equal(events().find((e) => e.event === 'probe').result, 'error ENOENT');
   assert.deepEqual(fs.readdirSync(path.join(data, 'work', 'runs')), [], 'and it is removed afterwards');
+});
+
+test('makeChangeReviewer: no template for the reviewer\'s home → refuse with an error, no agent started', async () => {
+  const { review, events } = setup({ steps: [{ say: 'VERDICT: allow' }], reviewHomeTemplate: tmpDir('no-template-') });
+  const result = await review(CHANGE);
+  assert.equal(result.verdict, 'refuse');
+  assert.match(result.error, /could not run.*config\.toml/);
+  assert.deepEqual(events(), []);
 });
 
 test('makeChangeReviewer: the agent refuses, with its reason', async () => {

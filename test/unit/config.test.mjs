@@ -66,6 +66,7 @@ test('loadEnv defaults', () => {
   assert.equal(e.gitCredentials, '');
   assert.equal(e.webdavPassword, '');
   assert.equal(e.agentUser, 'pagepolish-agent');
+  assert.equal(e.reviewHomeTemplate, null);
   assert.deepEqual(e.gitAuthor, { name: 'pagepolish', email: 'pagepolish@localhost' });
 });
 
@@ -84,6 +85,7 @@ test('loadEnv reads overrides', () => {
     PAGEPOLISH_FOLDER_CACHE_SECONDS: '1',
     PAGEPOLISH_SESSION_HOURS: '2',
     PAGEPOLISH_AGENT_USER: 'bot',
+    PAGEPOLISH_REVIEW_HOME_TEMPLATE: '/etc/pagepolish/agent',
     PAGEPOLISH_UNSAFE_SAME_USER: '1',
     PAGEPOLISH_GIT_AUTHOR_NAME: 'Bot',
     PAGEPOLISH_GIT_AUTHOR_EMAIL: 'bot@example.com',
@@ -100,6 +102,7 @@ test('loadEnv reads overrides', () => {
   assert.equal(e.folderCacheSeconds, 1);
   assert.equal(e.sessionHours, 2);
   assert.equal(e.agentUser, 'bot');
+  assert.equal(e.reviewHomeTemplate, '/etc/pagepolish/agent');
   assert.equal(e.unsafeSameUser, true);
   assert.deepEqual(e.gitAuthor, { name: 'Bot', email: 'bot@example.com' });
 });

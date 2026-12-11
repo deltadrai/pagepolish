@@ -66,6 +66,9 @@ export function loadEnv(env = process.env) {
     folderCacheSeconds: positiveInt(env, 'PAGEPOLISH_FOLDER_CACHE_SECONDS', 10),
     sessionHours: positiveInt(env, 'PAGEPOLISH_SESSION_HOURS', 12),
     agentUser: read(env, 'PAGEPOLISH_AGENT_USER', 'pagepolish-agent'),
+    // The server-owned directory the reviewer's fresh home is seeded from
+    // (null: the app's agents/vibe/).
+    reviewHomeTemplate: read(env, 'PAGEPOLISH_REVIEW_HOME_TEMPLATE', null),
     unsafeSameUser: ['1', 'true'].includes(read(env, 'PAGEPOLISH_UNSAFE_SAME_USER', '0')),
     gitAuthor: {
       name: read(env, 'PAGEPOLISH_GIT_AUTHOR_NAME', 'pagepolish'),

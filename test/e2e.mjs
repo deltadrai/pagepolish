@@ -112,19 +112,24 @@ time_limit = 120
 }, { root: origins });
 
 // ---- the agent: real vibe-acp, scripted model ------------------------------
-// Vibe reads $HOME/.vibe/config.toml; the agent's HOME is the server's agent
-// home. The reference config, with the scripted model as its only model.
+// The reference config with the scripted model as its only model. Vibe reads
+// $HOME/.vibe/config.toml: the editing agent's HOME is the server's agent
+// home; the reviewer's fresh home is seeded from a server-owned template
+// (PAGEPOLISH_REVIEW_HOME_TEMPLATE), never from the agent home.
 const llmLog = path.join(T, 'llm.log');
+const reviewTemplate = path.join(T, 'review-template');
 let llm = null;
 if (VIBE) {
   const llmPort = await freePort();
+  const config = fs.readFileSync(path.join(repoRoot, 'agents', 'vibe', 'config.toml'), 'utf8')
+    .replace(/^active_model = .*$/m, 'active_model = "fake"\nenable_model_catalog = false\nenable_builtin_models = false') +
+    `\n[[providers]]\nname = "fake"\napi_base = "http://127.0.0.1:${llmPort}/v1"\napi_key_env_var = ""\n\n` +
+    '[[models]]\nname = "fake-model"\nprovider = "fake"\nalias = "fake"\ninput_price = 0\noutput_price = 0\n';
   const vibeDir = path.join(T, 'data', 'work', 'agent-home', '.vibe');
   fs.mkdirSync(vibeDir, { recursive: true });
-  fs.writeFileSync(path.join(vibeDir, 'config.toml'),
-    fs.readFileSync(path.join(repoRoot, 'agents', 'vibe', 'config.toml'), 'utf8')
-      .replace(/^active_model = .*$/m, 'active_model = "fake"\nenable_model_catalog = false\nenable_builtin_models = false') +
-    `\n[[providers]]\nname = "fake"\napi_base = "http://127.0.0.1:${llmPort}/v1"\napi_key_env_var = ""\n\n` +
-    '[[models]]\nname = "fake-model"\nprovider = "fake"\nalias = "fake"\ninput_price = 0\noutput_price = 0\n');
+  fs.writeFileSync(path.join(vibeDir, 'config.toml'), config);
+  fs.mkdirSync(reviewTemplate);
+  fs.writeFileSync(path.join(reviewTemplate, 'config.toml'), config);
   fs.writeFileSync(llmLog, '');
   llm = spawn(process.execPath, [path.join(repoRoot, 'test', 'fake-llm.mjs'), String(llmPort), llmLog, 'acp'], { stdio: 'ignore' });
   process.on('exit', () => llm.kill('SIGKILL'));
@@ -151,6 +156,7 @@ const server = spawn(process.execPath, [path.join(repoRoot, 'server.mjs')], {
     PAGEPOLISH_OIDC_CLIENT_SECRET: 'test-secret',
     PAGEPOLISH_WEBDAV_PASSWORD: dav.password,
     PAGEPOLISH_UNSAFE_SAME_USER: '1',
+    ...(VIBE && { PAGEPOLISH_REVIEW_HOME_TEMPLATE: reviewTemplate }),
     NO_PROXY: '127.0.0.1,localhost',
     no_proxy: '127.0.0.1,localhost',
   },

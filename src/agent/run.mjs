@@ -30,40 +30,56 @@ const TRANSCRIPT_MAX = 64 * 1024 * 1024;
 const TRANSCRIPT_LINE_MAX = 1024 * 1024;
 const TEXT_MAX = 1024 * 1024;
 const RUN_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
-const TOOL_CALLS_MAX = 10000;
+export const TOOL_CALLS_MAX = 2000;
+const TOOL_CALL_SIZE_MAX = 64 * 1024;
 
-// `update`'s fields that are set, over `base`: an ACP ToolCallUpdate leaves
-// out (or nulls) what did not change.
-function overlay(base, update) {
-  const out = { ...base };
-  for (const [key, value] of Object.entries(update ?? {})) {
-    if (value !== null && value !== undefined && key !== 'sessionUpdate') out[key] = value;
+// The parts of a tool call the permission policy reads (policy.mjs): kind,
+// the locations' paths, and the paths of diff content. Nothing else is kept:
+// an agent's updates carry diffs and tool output of any size. What the
+// policy would reject anyway (locations that are no list) stays rejectable.
+function essentials(call) {
+  const out = {};
+  if (typeof call?.toolCallId === 'string') out.toolCallId = call.toolCallId;
+  if (call?.kind !== null && call?.kind !== undefined) out.kind = call.kind;
+  if (call?.locations !== null && call?.locations !== undefined) {
+    out.locations = Array.isArray(call.locations) ? call.locations.map((l) => ({ path: l?.path })) : false;
+  }
+  if (call?.content !== null && call?.content !== undefined) {
+    out.content = Array.isArray(call.content) ? call.content.filter((c) => c?.type === 'diff').map((c) => ({ type: 'diff', path: c.path })) : [];
   }
   return out;
 }
 
+// A tool call too large to keep becomes one the policy rejects.
+const bounded = (call) => (JSON.stringify(call).length > TOOL_CALL_SIZE_MAX ? { toolCallId: call.toolCallId, kind: 'other' } : call);
+
 // The tool calls an agent announced (session/update tool_call and
 // tool_call_update), per session and id, so a permission request that names
 // only the id (as Vibe's does) is judged by what the agent said it would do.
-// An id never announced keeps only the request's own fields, so without a
-// kind it is rejected.
-function toolCallLog() {
+// Later fields replace earlier ones (an ACP ToolCallUpdate leaves out or
+// nulls what did not change), and the request's own fields come last. An id
+// never announced in this session keeps only the request's own fields, so
+// without a kind it is rejected. The oldest calls are forgotten first.
+export function toolCallLog() {
   const calls = new Map();
   return {
+    get size() {
+      return calls.size;
+    },
     note(sessionId, update) {
       if (update?.sessionUpdate !== 'tool_call' && update?.sessionUpdate !== 'tool_call_update') return;
       if (typeof update.toolCallId !== 'string') return;
       const key = `${sessionId}\n${update.toolCallId}`;
       const known = calls.get(key);
       calls.delete(key);
-      calls.set(key, overlay(known, update));
+      calls.set(key, bounded({ ...known, ...essentials(update) }));
       if (calls.size > TOOL_CALLS_MAX) calls.delete(calls.keys().next().value);
     },
     complete(params) {
       const asked = params?.toolCall;
       if (!asked || typeof asked !== 'object') return params;
       const known = typeof asked.toolCallId === 'string' ? calls.get(`${params.sessionId}\n${asked.toolCallId}`) : undefined;
-      return { ...params, toolCall: overlay(known, asked) };
+      return { ...params, toolCall: { ...known, ...essentials(asked) } };
     },
   };
 }
@@ -410,25 +426,18 @@ function ensureDir(dir, mode) {
   fs.chmodSync(dir, mode);
 }
 
-// The files a fresh home starts with, copied from the shared home: the
-// agent's own configuration, nothing it wrote while working (sessions, notes).
-const HOME_SEED = ['.vibe/config.toml'];
+// A fresh home (the reviewer's) is seeded from a template the server owns,
+// never from the shared agent home, which the editing agent can write: by
+// default the app's own agents/vibe/, its config.toml as .vibe/config.toml.
+const REVIEW_HOME_TEMPLATE = path.join(import.meta.dirname, '..', '..', 'agents', 'vibe');
+const REVIEW_HOME_SEED = [['config.toml', '.vibe/config.toml']];
 
-// A copy of the regular file `rel` below `from` into `to`, through real
-// directories only (a symlinked directory the agent made is not followed).
-// False when there is no such file.
+// Copies the regular file `from` to `rel` below `to`, the directories on the
+// way group-shared like a workdir's. Throws when there is no such file: a
+// reviewer on the agent's defaults could approve its own tool calls.
 async function seedFile(from, to, rel) {
+  const data = await readRegular(from);
   const segments = rel.split('/');
-  for (let i = 1; i < segments.length; i++) {
-    const stat = await fs.promises.lstat(path.join(from, ...segments.slice(0, i))).catch(() => null);
-    if (!stat?.isDirectory()) return false;
-  }
-  let data;
-  try {
-    data = await readRegular(path.join(from, ...segments));
-  } catch {
-    return false;
-  }
   for (let i = 1; i < segments.length; i++) {
     const dir = path.join(to, ...segments.slice(0, i));
     await fs.promises.mkdir(dir, { recursive: true });
@@ -437,10 +446,12 @@ async function seedFile(from, to, rel) {
   const target = path.join(to, ...segments);
   await fs.promises.writeFile(target, data, { flag: 'wx', mode: 0o660 });
   await fs.promises.chmod(target, 0o660);
-  return true;
 }
 
-export function makeAgentRunner({ settings, ids, unsafeSameUser, home, workBase, runsDir, homeSeed = HOME_SEED, log = (m) => console.error(`[pagepolish] ${m}`) }) {
+export function makeAgentRunner({
+  settings, ids, unsafeSameUser, home, workBase, runsDir,
+  reviewHomeTemplate = REVIEW_HOME_TEMPLATE, reviewHomeSeed = REVIEW_HOME_SEED, log = (m) => console.error(`[pagepolish] ${m}`),
+}) {
   const ready = Boolean(ids) || Boolean(unsafeSameUser);
   // The agent's group may pass through to the workdir it is given (2770, an
   // unguessable name) but not list the others.
@@ -486,10 +497,11 @@ export function makeAgentRunner({ settings, ids, unsafeSameUser, home, workBase,
       return outside('prepare') ?? prepareWorkdir({ base: workBase, from, files, name });
     },
     // `command` and `timeLimit` replace [agent]'s for this run (the
-    // reviewer's). `freshHome` runs it with a new home seeded only with the
-    // agent's configuration and removed afterwards, so nothing an earlier
-    // round left in the shared home can steer it (the reviewer); editor
-    // rounds keep the shared home, where their sessions live.
+    // reviewer's). `freshHome` runs it with a new home seeded only from the
+    // server's template and removed afterwards, so nothing an earlier round
+    // left in the shared home can steer it (the reviewer); a template file
+    // that is missing fails the run before the agent starts. Editor rounds
+    // keep the shared home, where their sessions live.
     async run({ workdir, prompt, sessionId = null, runName, tools = 'policy', command = null, timeLimit = null, freshHome = false }) {
       const refused = outside('run');
       if (refused) return refused;
@@ -502,7 +514,7 @@ export function makeAgentRunner({ settings, ids, unsafeSameUser, home, workBase,
       const own = await fs.promises.mkdtemp(path.join(workBase, 'h-'));
       try {
         await fs.promises.chmod(own, 0o2770);
-        for (const rel of homeSeed) await seedFile(home, own, rel);
+        for (const [source, target] of reviewHomeSeed) await seedFile(path.join(reviewHomeTemplate, source), own, target);
         // A VIBE_HOME passed through [agent].env would lead back to the shared home.
         const envOverrides = agent.env.includes('VIBE_HOME') ? { VIBE_HOME: path.join(own, '.vibe') } : {};
         return await runAgent({ ...options, home: own, envOverrides });
