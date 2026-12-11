@@ -2,12 +2,9 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
-import { makeAgentRunner } from '../../src/agent/run.mjs';
 import { Reviews } from '../../src/reviews.mjs';
-import { FIXTURE, sh, startApp, tmpDir } from '../helpers.mjs';
+import { agentRunner, fakeAgent, FIXTURE, sh, startApp, tmpDir } from '../helpers.mjs';
 
-const FAKE = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'fake-acp-agent.mjs');
 const SHEET = '001 beispiel-blatt-ü×.html';
 const SHEET_URL = `/${encodeURIComponent(SHEET)}`;
 const ORIGINAL = fs.readFileSync(path.join(FIXTURE, 'site', SHEET), 'utf8');
@@ -30,35 +27,6 @@ git = "${gitServer.url}/sample.git"
 
 const allow = { review: async () => ({ verdict: 'allow', reason: '', error: null }) };
 
-// The fake ACP agent: its script can be replaced between rounds.
-function fakeAgent(steps, { timeLimit = 60 } = {}) {
-  const dir = tmpDir('fake-agent-');
-  const script = path.join(dir, 'script.json');
-  const logFile = path.join(dir, 'log.ndjson');
-  const setScript = (s) => fs.writeFileSync(script, JSON.stringify(s));
-  setScript(steps);
-  process.env.FAKE_ACP_SCRIPT = script;
-  process.env.FAKE_ACP_LOG = logFile;
-  return {
-    settings: { command: [process.execPath, FAKE], env: ['FAKE_ACP_SCRIPT', 'FAKE_ACP_LOG'], timeLimit },
-    setScript,
-    events: () => (fs.existsSync(logFile) ? fs.readFileSync(logFile, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []),
-  };
-}
-
-function runner(settings, { unsafeSameUser = true } = {}) {
-  const data = tmpDir('agent-data-');
-  return makeAgentRunner({
-    settings: () => settings,
-    ids: null,
-    unsafeSameUser,
-    home: path.join(data, 'work', 'agent-home'),
-    workBase: path.join(data, 'work', 'runs'),
-    runsDir: path.join(data, 'server', 'runs'),
-    log: () => {},
-  });
-}
-
 // The app with a Reviews over a fake agent (or `agent`), and two open threads
 // on the sheet of live~sample.
 async function setup(t, { steps = [], reviewer = allow, unsafeSameUser = true, agent, timeLimit } = {}) {
@@ -67,7 +35,7 @@ async function setup(t, { steps = [], reviewer = allow, unsafeSameUser = true, a
   const app = await startApp(t, {
     toml,
     extend: ({ sites, state, comments }) => {
-      const runnerUsed = agent ?? runner(fake.settings, { unsafeSameUser });
+      const runnerUsed = agent ?? agentRunner(fake.settings, { unsafeSameUser });
       return { agent: runnerUsed, reviews: new Reviews({ sites, state, comments, agent: runnerUsed, reviewer, log: (m) => logs.push(m) }) };
     },
   });
@@ -311,7 +279,7 @@ test('recover after a crash mid-round marks it failed and reopens its threads', 
   const record = app.state.readJson(`reviews/${id2}.json`);
   app.state.writeJson(`reviews/${id2}.json`, { ...record, running: false, queued: false, publishing: true, rounds: [] });
 
-  const restarted = new Reviews({ sites: app.sites, state: app.state, comments: app.comments, agent: runner(fake.settings), reviewer: allow, log: (m) => logs.push(m) });
+  const restarted = new Reviews({ sites: app.sites, state: app.state, comments: app.comments, agent: agentRunner(fake.settings), reviewer: allow, log: (m) => logs.push(m) });
   await restarted.recover();
   const view = restarted.view(restarted.get(id));
   assert.equal(view.phase, 'failed');
@@ -367,7 +335,7 @@ test('a lost worktree is rebuilt from the review branch, lazily and by recover',
 
   // After a lost volume: a new process, its worktrees gone.
   loseWorktree(site, id);
-  const restarted = new Reviews({ sites: app.sites, state: app.state, comments: app.comments, agent: runner(fake.settings), reviewer: allow, log: (m) => logs.push(m) });
+  const restarted = new Reviews({ sites: app.sites, state: app.state, comments: app.comments, agent: agentRunner(fake.settings), reviewer: allow, log: (m) => logs.push(m) });
   await restarted.recover();
   assert.equal(fs.readFileSync(path.join(worktree(site, id), 'site', SHEET), 'utf8'), EDITED);
   loseWorktree(site, id);

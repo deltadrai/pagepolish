@@ -1,7 +1,8 @@
 // pagepolish: loads the configuration, opens the state repository, mirrors the
 // sites and serves them. Layout under PAGEPOLISH_DATA_DIR/server: state/ (the
 // state clone), sites/<name>/ (site clones), cache/ (WebDAV folder files),
-// runs/ (agent run logs), session.key, git-credentials. Under
+// staging/ (a folder edit's files on their way to the agent), runs/ (agent
+// run logs), session.key, git-credentials. Under
 // PAGEPOLISH_DATA_DIR/work, shared with the agent's user: runs/ (workdirs)
 // and agent-home/.
 import http from 'node:http';
@@ -10,6 +11,7 @@ import { makeChangeReviewer } from './src/agent/review.mjs';
 import { checkAgentUser, makeAgentRunner } from './src/agent/run.mjs';
 import { Comments } from './src/comments.mjs';
 import { ConfigError, loadEnv, parseSettings } from './src/config.mjs';
+import { FolderEdits } from './src/folder-edit.mjs';
 import { configureGit } from './src/git.mjs';
 import { createHandler } from './src/http.mjs';
 import { Oidc } from './src/oidc.mjs';
@@ -98,9 +100,12 @@ const reviewer = makeChangeReviewer({ agent, settings: () => settings });
 const comments = new Comments(state);
 const reviews = new Reviews({ sites, state, comments, agent, reviewer });
 await reviews.recover();
+const folderEdits = new FolderEdits({
+  webdav: () => webdav, comments, agent, reviewer, state, settings: () => settings, stagingDir: path.join(serverDir, 'staging'), log,
+});
 
 const server = http.createServer(createHandler({
-  env, settings: () => settings, key, oidc, sites, state, comments, webdav: () => webdav, agent, reviewer, reviews,
+  env, settings: () => settings, key, oidc, sites, state, comments, webdav: () => webdav, agent, reviewer, reviews, folderEdits,
 }));
 await new Promise((resolve, reject) => {
   server.once('error', reject);

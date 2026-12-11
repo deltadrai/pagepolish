@@ -8,6 +8,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { makeAgentRunner } from '../src/agent/run.mjs';
 import { Comments } from '../src/comments.mjs';
 import { loadEnv, parseSettings } from '../src/config.mjs';
 import { configureGit } from '../src/git.mjs';
@@ -145,6 +146,38 @@ export async function gitHttpServer(root, { auth } = {}) {
 }
 
 export const FIXTURE = path.join(path.dirname(fileURLToPath(import.meta.url)), 'fixtures', 'sample');
+const FAKE_ACP = path.join(path.dirname(fileURLToPath(import.meta.url)), 'fake-acp-agent.mjs');
+
+// The fake ACP agent (test/fake-acp-agent.mjs) with `steps`: its [agent]
+// settings, a way to replace the script between rounds, and its event log.
+export function fakeAgent(steps, { timeLimit = 60 } = {}) {
+  const dir = tmpDir('fake-agent-');
+  const script = path.join(dir, 'script.json');
+  const logFile = path.join(dir, 'log.ndjson');
+  const setScript = (s) => fs.writeFileSync(script, JSON.stringify(s));
+  setScript(steps);
+  process.env.FAKE_ACP_SCRIPT = script;
+  process.env.FAKE_ACP_LOG = logFile;
+  return {
+    settings: { command: [process.execPath, FAKE_ACP], env: ['FAKE_ACP_SCRIPT', 'FAKE_ACP_LOG'], timeLimit },
+    setScript,
+    events: () => (fs.existsSync(logFile) ? fs.readFileSync(logFile, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []),
+  };
+}
+
+// An AgentRunner for `settings` ([agent]) as the server's own user, in a fresh data directory.
+export function agentRunner(settings, { unsafeSameUser = true } = {}) {
+  const data = tmpDir('agent-data-');
+  return makeAgentRunner({
+    settings: () => settings,
+    ids: null,
+    unsafeSameUser,
+    home: path.join(data, 'work', 'agent-home'),
+    workBase: path.join(data, 'work', 'runs'),
+    runsDir: path.join(data, 'server', 'runs'),
+    log: () => {},
+  });
+}
 
 export function readTree(dir, base = dir) {
   const files = {};
@@ -208,7 +241,7 @@ export function rawGet(base, rawPath, headers = {}) {
 //   dav             files of the WebDAV folder; adds [folder] to the settings
 //   webdavPassword  what the server is told is the WebDAV password
 //   cacheSeconds    PAGEPOLISH_FOLDER_CACHE_SECONDS
-//   extend          ({ sites, state, comments, serverDir, settings }) => more of
+//   extend          ({ sites, state, comments, webdav, serverDir, settings }) => more of
 //                   the handler's context (e.g. reviews); returned as `extra`
 export async function startApp(t, { groups = ['pages'], toml, siteGit, dav: davFiles, webdavPassword, cacheSeconds, extend } = {}) {
   const root = tmpDir('bare-');
@@ -272,7 +305,7 @@ git = "${siteGit ?? `${gitServer.url}/sample.git`}"
   fs.mkdirSync(path.join(stateDir, '.git'), { recursive: true });
   const state = new StateRepo({ url: 'unused', dir: stateDir, pushSeconds: 3600 });
   const comments = new Comments(state);
-  const extra = (await extend?.({ sites, state, comments, serverDir, settings })) ?? {};
+  const extra = (await extend?.({ sites, state, comments, webdav, serverDir, settings })) ?? {};
   handler = createHandler({ env, settings: () => settings, key, oidc, sites, state, comments, webdav: () => webdav, log: (m) => logs.push(m), ...extra });
   return { base, bare, sites, serverDir, settings, provider, logs, env, gitServer, dav, webdav, state, comments, extra, browser: () => browser(base) };
 }

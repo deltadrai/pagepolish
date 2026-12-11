@@ -105,6 +105,15 @@ test('put with the current etag writes, returns the new etag and drops the cache
   assert.equal(dav.stats().GET, 2);
 });
 
+test('put with force writes without If-Match (putting back a file this client wrote)', async (t) => {
+  const { dav, root, client } = await davSetup(t);
+  const webdav = client();
+  fs.writeFileSync(path.join(root, 'angebot.html'), '<p>changed</p>');
+  await webdav.put('angebot.html', Buffer.from('<p>back</p>'), null, { force: true });
+  assert.equal(fs.readFileSync(path.join(root, 'angebot.html'), 'utf8'), '<p>back</p>');
+  assert.equal(dav.requests.find((r) => r.method === 'PUT').headers['if-match'], undefined);
+});
+
 test('copy refuses to overwrite and keeps both files', async (t) => {
   const { root, client } = await davSetup(t);
   const webdav = client();
@@ -145,6 +154,9 @@ test('requests carry Basic auth and nothing else of ours; paths cannot leave the
   const headers = dav.requests[0].headers;
   assert.equal(headers.authorization, `Basic ${Buffer.from(`${dav.user}:${dav.password}`).toString('base64')}`);
   assert.equal(headers.cookie, undefined);
+  // An uncompressed answer keeps the ETag that If-Match needs later (Apache's
+  // mod_deflate suffixes it with -gzip otherwise).
+  assert.equal(headers['accept-encoding'], 'identity');
   for (const bad of ['../x', 'a/../../x', 'a//b', '', './x', '/x']) {
     await assert.rejects(webdav.get(bad), /path/, bad);
   }

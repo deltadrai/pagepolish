@@ -6,6 +6,7 @@
 // counts as a refusal. Git rounds turn a refusal into a warning, folder edits
 // follow [review].folder (spec 6.6).
 import crypto from 'node:crypto';
+import { isRisky } from '../workdir.mjs';
 
 export const REVIEW_INSTRUCTIONS = `You are a security reviewer for a static website. You see only a diff: the
 change another agent made to the site's files. Judge whether the change is
@@ -154,4 +155,31 @@ export function makeChangeReviewer({ agent, settings }) {
       return { verdict, reason, error: clear ? null : NO_VERDICT };
     },
   };
+}
+
+// ---- for the callers: the review loop and folder edits ----
+
+// What the floor and the reviewer read: text, or a note for a binary file.
+const asText = (buf) => (buf.includes(0) ? `[binary file, ${buf.length} bytes]` : buf.toString('utf8'));
+
+// The changes of `files` as text ({ path, before, after }, null where the
+// file did not exist before or does not after), from Maps of Buffers.
+export const textChanges = (files, before, after) => files.map((rel) => ({
+  path: rel,
+  before: before.has(rel) ? asText(before.get(rel)) : null,
+  after: after.has(rel) ? asText(after.get(rel)) : null,
+}));
+
+// The paths of the changes the fixed floor (isRisky) flags.
+export const riskyPaths = (changes) => changes
+  .filter((c) => c.after !== null && isRisky(c.path, c.before ?? '', c.after))
+  .map((c) => c.path);
+
+// The reviewer's verdict on `changes`; a reviewer that throws could not check.
+export async function askReviewer(reviewer, changes) {
+  try {
+    return await reviewer.review({ changes });
+  } catch (error) {
+    return refused(FAILED, error.message);
+  }
 }

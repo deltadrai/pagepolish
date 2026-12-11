@@ -11,8 +11,9 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { buildPrompt, parseReplies } from './agent/prompt.mjs';
+import { askReviewer, riskyPaths, textChanges } from './agent/review.mjs';
 import * as G from './git.mjs';
-import { applyChanges, diffWorkdir, isRisky, readRegular } from './workdir.mjs';
+import { applyChanges, diffWorkdir, readRegular } from './workdir.mjs';
 
 export class ReviewError extends Error {
   constructor(status, message) {
@@ -26,9 +27,6 @@ const RULES_FILES = ['PAGEPOLISH.md', 'PAGES.md'];
 const SUMMARY_MAX = 8000;
 const now = () => new Date().toISOString();
 const clip = (s, n) => (s.length > n ? `${s.slice(0, n)}…` : s);
-
-// What the reviewer and the risk check read: text, or a note for binary files.
-const asText = (buf) => (buf.includes(0) ? `[binary file, ${buf.length} bytes]` : buf.toString('utf8'));
 
 // A git author name: no angle brackets or line breaks.
 const authorName = (name) => String(name ?? '').replace(/[<>\r\n]/g, '').trim() || 'pagepolish';
@@ -342,23 +340,9 @@ export class Reviews {
 
   // Advisory on git sites: the floor's hits and the reviewer's refusal.
   async #warnings(files, before, after) {
-    const warnings = [];
-    for (const rel of files) {
-      if (after.has(rel) && isRisky(rel, before.has(rel) ? asText(before.get(rel)) : '', asText(after.get(rel)))) {
-        warnings.push(`adds or changes scripts, frames or event handlers in ${rel}`);
-      }
-    }
-    const changes = files.map((rel) => ({
-      path: rel,
-      before: before.has(rel) ? asText(before.get(rel)) : null,
-      after: after.has(rel) ? asText(after.get(rel)) : null,
-    }));
-    let verdict;
-    try {
-      verdict = await this.reviewer.review({ changes });
-    } catch (error) {
-      verdict = { verdict: 'refuse', reason: '', error: error.message };
-    }
+    const changes = textChanges(files, before, after);
+    const warnings = riskyPaths(changes).map((rel) => `adds or changes scripts, frames or event handlers in ${rel}`);
+    const verdict = await askReviewer(this.reviewer, changes);
     if (verdict.error) warnings.push('reviewer could not check this round');
     else if (verdict.verdict !== 'allow') warnings.push(`reviewer: ${verdict.reason}`);
     return warnings;

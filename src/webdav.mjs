@@ -143,7 +143,10 @@ export class WebDav {
 
     let res;
     try {
-      res = await this.#request('GET', rel, cached?.meta.etag ? { 'If-None-Match': cached.meta.etag } : {});
+      // Uncompressed: a server may suffix the ETag of a compressed answer
+      // (Apache's mod_deflate adds -gzip), and If-Match needs the real one.
+      const headers = { 'Accept-Encoding': 'identity', ...(cached?.meta.etag && { 'If-None-Match': cached.meta.etag }) };
+      res = await this.#request('GET', rel, headers);
       if (res.status === 304 && cached) {
         this.#lastLogged = null;
         cached.meta.checkedAt = Date.now();
@@ -176,10 +179,12 @@ export class WebDav {
   }
 
   // Replaces `rel` if it still has `etag`. Returns the new etag (null if the
-  // server did not send one).
-  async put(rel, body, etag) {
-    if (!etag) throw new Error('WebDAV put needs the etag of the version being replaced');
-    const res = await this.#request('PUT', rel, { 'If-Match': etag, 'Content-Type': 'application/octet-stream' }, body);
+  // server did not send one). `force` writes whatever `rel` holds now: only
+  // for putting back a file this client has just written.
+  async put(rel, body, etag, { force = false } = {}) {
+    if (!etag && !force) throw new Error('WebDAV put needs the etag of the version being replaced');
+    const headers = { ...(!force && { 'If-Match': etag }), 'Content-Type': 'application/octet-stream' };
+    const res = await this.#request('PUT', rel, headers, body);
     if (res.status === 412) throw new PreconditionFailed('the file has changed since it was read');
     if (res.status < 200 || res.status > 299) throw new WebDavError(`WebDAV PUT answered ${res.status}`, res.status);
     this.invalidate(rel);

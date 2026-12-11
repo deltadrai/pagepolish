@@ -10,6 +10,8 @@
 //   /_pagepolish/api/sites/<site>/send          POST: send the open threads
 //   /_pagepolish/api/reviews/<id>[/diff]        a review, its diff
 //   /_pagepolish/api/reviews/<id>/send|publish|discard   POST
+//   /_pagepolish/api/folder/send               POST { page }: edit a folder page
+//   /_pagepolish/api/folder/status?page=…      that page's last edit
 //   /_pagepolish/preview/<id>/<path>            an open review's site folder
 //   /                             the sites the user may view
 //   /<site>/<path>                the live site, with the bar injected
@@ -17,6 +19,7 @@
 import crypto from 'node:crypto';
 import path from 'node:path';
 import { handleAnnotate } from './annotate-api.mjs';
+import { FolderEditError } from './folder-edit.mjs';
 import { clearLoginCookie } from './oidc.mjs';
 import { ReviewError } from './reviews.mjs';
 import { BASE_HEADERS, isHtml, resolveFile, sendBuffer, sendFile } from './serve.mjs';
@@ -31,6 +34,7 @@ const SCRIPTS = {
   '/_pagepolish/annotate.js': path.join(ROOT, 'vendor', 'annotate', 'annotate.js'),
 };
 const NO_STORE = { 'Cache-Control': 'no-store' };
+const BODY_MAX = 16 * 1024;
 
 function send(res, status, body, headers = {}) {
   res.writeHead(status, { ...BASE_HEADERS, ...headers });
@@ -78,9 +82,11 @@ export function guard(req, res, ctx) {
   return user;
 }
 
-// The path split into decoded segments, or a status to answer with. A segment
-// that is a dot segment, a dotfile, or hides a separator or NUL is a 404;
-// only the last segment may be empty (a directory).
+// A dot segment, a dotfile, or a segment that hides a separator or NUL.
+const badSegment = (s) => s.startsWith('.') || /[/\\\0]/.test(s);
+
+// The path split into decoded segments, or a status to answer with. A bad
+// segment is a 404; only the last segment may be empty (a directory).
 function pathSegments(pathname) {
   const segments = [];
   try {
@@ -89,8 +95,31 @@ function pathSegments(pathname) {
     return { status: 400 };
   }
   const last = segments.length - 1;
-  const bad = segments.some((s, i) => (s === '' ? i !== last : s.startsWith('.') || /[/\\\0]/.test(s)));
+  const bad = segments.some((s, i) => (s === '' ? i !== last : badSegment(s)));
   return bad ? { status: 404 } : { segments };
+}
+
+// A folder page named in a request (a decoded path) that passes the rules of
+// a request path and names a file, or null.
+function folderPage(page) {
+  if (typeof page !== 'string' || !page || page.length > 1024) return null;
+  return page.split('/').some((s) => s === '' || badSegment(s)) ? null : page;
+}
+
+// A small JSON request body, or undefined when it is too large or not JSON.
+async function smallJson(req) {
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size <= BODY_MAX) chunks.push(chunk); // past the limit the rest is drained, not kept
+  }
+  if (size > BODY_MAX) return undefined;
+  try {
+    return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  } catch {
+    return undefined;
+  }
 }
 
 export function createHandler(ctx) {
@@ -294,6 +323,31 @@ export function createHandler(ctx) {
     return true;
   }
 
+  // folder/send (POST { page }, edit) and folder/status?page= (GET, view)
+  // under /_pagepolish/api/. False, having sent nothing, for other paths.
+  async function folderApi(req, res, user, method, pathname, url) {
+    const sending = pathname === `${API}folder/send` && method === 'POST';
+    if (!sending && !(pathname === `${API}folder/status` && method === 'GET')) return false;
+    const edits = ctx.folderEdits;
+    if (!edits || !ctx.settings().folder) {
+      if (!req.readableEnded) req.resume();
+      json(res, 404, { error: 'No folder is configured' });
+      return true;
+    }
+    const page = folderPage(sending ? (await smallJson(req))?.page : url.searchParams.get('page'));
+    if (!page) {
+      json(res, 400, { error: 'Bad page' });
+      return true;
+    }
+    try {
+      json(res, 200, sending ? edits.send(user, page) : edits.status(page));
+    } catch (error) {
+      if (!(error instanceof FolderEditError)) throw error;
+      json(res, error.status, { error: error.message });
+    }
+    return true;
+  }
+
   // /_pagepolish/preview/<id>/<path>: an open review's site folder as the
   // live site would serve it, never cached. A closed review sends the
   // browser to the live page.
@@ -352,6 +406,7 @@ export function createHandler(ctx) {
         const user = guard(req, res, ctx);
         if (!user) return;
         if (pathname.startsWith(ANNOTATE)) return await annotate(req, res, user, pathname);
+        if (pathname.startsWith(API) && await folderApi(req, res, user, method, pathname, url)) return;
         if (pathname.startsWith(API) && await reviewApi(req, res, user, method, pathname)) return;
         return text(res, 405, 'Method not allowed');
       }
@@ -373,6 +428,7 @@ export function createHandler(ctx) {
       if (pathname === `${API}me`) return me(res, user, url);
       if (pathname.startsWith(ANNOTATE)) return await annotate(req, res, user, pathname);
       if (pathname.startsWith(API)) {
+        if (await folderApi(req, res, user, method, pathname, url)) return;
         if (await reviewApi(req, res, user, method, pathname)) return;
         return json(res, 404, { error: 'Not found' });
       }
