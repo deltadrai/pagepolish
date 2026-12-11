@@ -238,9 +238,11 @@ name.
 
 1. **Send to agent** on a folder page takes that page's open threads.
 2. The server copies the page and the files it uses (relative `src`, `href`
-   and CSS `url()` in the same folder or below) into a throwaway copy. The
-   agent edits that copy. Only those files may change: no new, removed or
-   renamed files, no dotfiles.
+   and CSS `url()` in the same folder or below, if they are `.css`, `.js`,
+   `.svg` or `.txt`) into a throwaway copy. Other pages it links to are not
+   copied: an edit changes one page, so send from each page. The agent edits
+   that copy. Only those files may change: no new, removed or renamed files,
+   no dotfiles.
 3. The change is written only if the fixed check and the reviewer agent both
    accept it (see Security model). Otherwise nothing is written, the threads
    stay open, and the bar says why.

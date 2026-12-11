@@ -23,7 +23,8 @@ export class FolderEditError extends Error {
 }
 
 const SCOPE = 'folder';
-const EDITABLE = new Set(['.html', '.htm', '.css', '.js', '.svg', '.txt']);
+// Besides the page itself: the page is the only HTML file an edit may change.
+const ASSETS = new Set(['.css', '.js', '.svg', '.txt']);
 const PAGE = /\.html?$/i;
 const RULES_FILES = ['PAGEPOLISH.md', 'PAGES.md'];
 const BACKUP_TRIES = 20;
@@ -75,8 +76,10 @@ function resolveRef(base, ref) {
   return out.length > base.length ? out.join('/') : null;
 }
 
-// The page itself and the editable files it references (relative src=,
-// href= and CSS url() in <style> and style=) in its folder or below.
+// The page itself and the assets it references (relative src=, href= and
+// CSS url() in <style> and style=) in its folder or below. Other pages it
+// links to or frames are not among them: an edit changes only the page it
+// was sent from.
 export function referencedFiles(html, pageRel) {
   const base = pageRel.split('/').slice(0, -1);
   // Attribute values carry character references; <style> text does not.
@@ -88,7 +91,7 @@ export function referencedFiles(html, pageRel) {
   const files = new Set([pageRel]);
   for (const ref of refs) {
     const rel = resolveRef(base, ref);
-    if (rel && EDITABLE.has(path.posix.extname(rel).toLowerCase())) files.add(rel);
+    if (rel && ASSETS.has(path.posix.extname(rel).toLowerCase())) files.add(rel);
   }
   return [...files];
 }

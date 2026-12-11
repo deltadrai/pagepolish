@@ -115,7 +115,17 @@ test('referencedFiles: below the folder, decoded, de-duplicated, no dotfiles or 
     <style>@font-face { src: url( "font.svg" ) } .x { background: url('../up.svg') }</style>
     <p>url(text.css) in text is not a reference</p>`;
   assert.deepEqual(referencedFiles(html, 'plan.html'), [
-    'plan.html', 'sub/a.css', 'sub/x.js', 'p q.html', 'sub/b.txt', 'a&b.html', 'font.svg',
+    'plan.html', 'sub/a.css', 'sub/x.js', 'sub/b.txt', 'font.svg',
+  ]);
+});
+
+// An edit changes the page it was sent from: other pages it links to, framed
+// or not, are not copied for the agent (send from each page instead).
+test('referencedFiles: the page is the only HTML file', () => {
+  const html = `<a href="other.html">o</a><a href="sub/next.HTM">n</a><iframe src="frame.html"></iframe>
+    <link rel="stylesheet" href="s.css"><img src="logo.svg"><a href="notes.txt">t</a><script src="app.js"></script>`;
+  assert.deepEqual(referencedFiles(html, 'team x/plan ü.html'), [
+    'team x/plan ü.html', 'team x/s.css', 'team x/logo.svg', 'team x/notes.txt', 'team x/app.js',
   ]);
 });
 
