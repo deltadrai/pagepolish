@@ -4,7 +4,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
-import { diffWorkdir, isRisky, prepareWorkdir, RISKY_LINE } from '../../src/workdir.mjs';
+import { diffWorkdir, isRisky, prepareWorkdir } from '../../src/workdir.mjs';
 import { readTree, tmpDir } from '../helpers.mjs';
 
 const sha1 = (text) => crypto.createHash('sha1').update(text).digest('hex');
@@ -113,14 +113,70 @@ test('diffWorkdir: a file replaced by a link is special and deleted', async () =
 });
 
 test('isRisky', () => {
-  assert.equal(isRisky('<p>a</p>', '<p>b</p>'), false);
-  assert.equal(isRisky('<p>a</p>', '<p>a</p>\n<script>x()</script>'), true);
-  assert.equal(isRisky('<script src="a.js"></script>', '<script src="a.js"></script>'), false);
-  assert.equal(isRisky('', '<a href="https://evil.example">x</a>'), true);
-  assert.equal(isRisky('<p>a</p>', '<p>a</p>\n<iframe src="x.html"></iframe>'), true);
-  assert.equal(isRisky('<p>a</p>', '<p onclick="x()">a</p>'), true);
-  assert.equal(isRisky('<div\n  class="a">', '<div\nonmouseover="x()"\n  class="a">'), true, 'a handler at the start of a line');
-  assert.equal(isRisky('<a href="b.html">b</a>', '<a href="javascript:alert(1)">b</a>'), true);
-  assert.equal(isRisky('a\r\nb', 'b\r\na'), false, 'moving lines around adds nothing');
-  assert.equal(RISKY_LINE.test('<EMBED src=x>'), true);
+  assert.equal(isRisky('a.html', '<p>a</p>', '<p>b</p>'), false);
+  assert.equal(isRisky('a.html', '<p>a</p>', '<p>a</p>\n<script>x()</script>'), true);
+  assert.equal(isRisky('a.html', '<script src="a.js"></script>', '<script src="a.js"></script>'), false);
+  assert.equal(isRisky('a.html', '', '<a href="https://evil.example">x</a>'), true);
+  assert.equal(isRisky('a.html', 'a\r\nb', 'b\r\na'), false, 'moving lines around adds nothing');
+  assert.equal(isRisky('a.html', '<a href="https://x.example/">x</a>', '<a href="https://x.example/">link</a>'), false, 'an existing link kept');
+  assert.equal(isRisky('a.html', '<a href="https://x.example/">x</a>', '<a href="https://x.example/">x</a> <a href="https://x.example/">y</a>'), true, 'one more external link');
+});
+
+test('isRisky: any change to a script file', () => {
+  assert.equal(isRisky('lib/app.js', 'let a = 1;\n', 'let a = 2;\n'), true);
+  assert.equal(isRisky('x.MJS', 'a', 'b'), true);
+  assert.equal(isRisky('lib/app.js', 'let a = 1;\n', 'let a = 1;\n'), false);
+  assert.equal(isRisky('style.css', 'a { color: red }', 'a { color: blue }'), false);
+});
+
+test('isRisky: any change inside a script element', () => {
+  const page = (body) => `<p>a</p>\n<script>\n  init();\n${body}</script>\n`;
+  assert.equal(isRisky('a.html', page(''), page('')), false);
+  assert.equal(isRisky('a.html', page(''), page('  fetch("/steal");\n')), true);
+  assert.equal(isRisky('a.svg', '<svg><script>a()</script></svg>', '<svg><script>b()</script></svg>'), true);
+  assert.equal(isRisky('a.html', '<script>a()</script><script>b()</script>', '<script>b()</script><script>a()</script>'), true, 'regions compared in order');
+  assert.equal(isRisky('a.html', '<script>a()</script>\n<p>x</p>', '<script>a()</script>\n<p>y</p>'), false);
+});
+
+test('isRisky: the old line-membership bypasses', () => {
+  // A second inline script whose lines each already exist elsewhere on the page.
+  const before = '<script>\nfetch(x)\n</script>\n<p>a</p>';
+  assert.equal(isRisky('a.html', before, `${before}\n<script>\nfetch(x)\n</script>`), true);
+  // A handler split over lines.
+  assert.equal(isRisky('a.html', '<img src="a.png">', '<img src="a.png" onerror\n="alert(1)">'), true);
+  assert.equal(isRisky('a.html', '<div\n  class="a">', '<div\nonmouseover="x()"\n  class="a">'), true);
+  // A script file.
+  assert.equal(isRisky('app.js', 'ok()', 'ok(); steal()'), true);
+});
+
+test('isRisky: the pattern set', () => {
+  const adds = (snippet) => isRisky('a.html', '<p>a</p>', `<p>a</p>${snippet}`);
+  for (const snippet of [
+    '<SCRIPT>x()</SCRIPT>', '<iframe src="x.html"></iframe>', '<frame src="x.html">', '<frameset>', '<object data="x">', '<EMBED src=x>',
+    '<base href="/x/">', '<form action="send">', '<meta http-equiv="refresh" content="0;url=a.html">', "<meta http-equiv='Refresh' content=0>",
+    '<link rel="import" href="x.html">', '<iframe srcdoc="<b>x</b>">', '<p srcdoc = "x">',
+    '<p onclick="x()">', '<a/onclick="x()">', '<a href="b.html"onclick="x()">', '<p ONLOAD = x>',
+    '<a href="javascript:alert(1)">', '<a href="JaVaScRiPt:alert(1)">', '<a href="java\tscript:alert(1)">',
+    '<a href="java&#x73;cript:alert(1)">', '<a href="&#106;avascript:alert(1)">', '<a href="javascript&colon;alert(1)">',
+    '<a href="javascript%3Aalert(1)">', '<a href="java%73cript:x">',
+    '<a href="https://evil.example">', '<img src="http://evil.example/a.png">', '<img src="//evil.example/a.png">', '<img src=//evil.example/a.png>',
+    "<a href='//evil.example'>", '<a href="/\\evil.example">', '<a href="&sol;&sol;evil.example">', '<a href="ftp://evil.example/x">',
+    '<div style="background:url(//evil.example/a.png)">', "<style>p { background: url( '//evil.example/a.png' ) }</style>",
+    '<a href="https://cdn.jsdelivr.net/x">',
+  ]) assert.equal(adds(snippet), true, snippet);
+  for (const snippet of [
+    '<p>one = 1 and only</p>', '<a href="b.html">b</a>', '<img src="img/a.png">', '<a href="/b.html">', '<a href="#top">',
+    '<p>scripted reality</p>', '<div style="background:url(img/a.png)">', '<p>a // b</p>', '<p>&lt;script&gt; is escaped</p>',
+  ]) assert.equal(adds(snippet), false, snippet);
+  assert.equal(isRisky('a.css', 'p { color: red }', 'p { background: url("https://evil.example/a.png") }'), true);
+  assert.equal(isRisky('a.css', 'p { color: red }', '@import "//evil.example/a.css";'), true);
+});
+
+test('isRisky stays fast on hostile input (the agent writes it)', () => {
+  const M = 1 << 20;
+  const started = Date.now();
+  for (const text of ['<meta '.repeat(M / 6), '<link rel='.repeat(M / 10), 'a.'.repeat(M / 2), '<a onx="'.repeat(M / 8), '<script>'.repeat(M / 8)]) {
+    isRisky('a.html', '', text);
+  }
+  assert.ok(Date.now() - started < 3000, `took ${Date.now() - started} ms`);
 });

@@ -5,9 +5,11 @@
 //
 // The agent is started through `/bin/sh -c 'umask 0007 && exec …'` so what it
 // creates stays group-writable for the server, in its own process group so a
-// stop reaches whatever it started. The server keeps only CAP_SETUID and
-// CAP_SETGID, so it cannot signal another uid's processes itself: signals go
-// through a short-lived helper started as the agent's uid.
+// stop reaches whatever it started. The server signals it directly (in the
+// image it keeps CAP_KILL next to CAP_SETUID/CAP_SETGID). A process can leave
+// the group (setsid), so after a round under the agent's own uid every
+// process of that uid is killed, and the round fails unless they are gone:
+// nothing of the agent may still run while its workdir is compared and used.
 import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -84,32 +86,61 @@ function lineSplitter(onLine, max) {
   };
 }
 
-// Sends `signal` to the process group `pgid`. Another uid's processes are
-// signalled by a helper running as that uid.
-function signalGroup(pgid, signal, uid, gid) {
-  if (uid === null) {
+function signalGroup(pgid, signal) {
+  try {
+    process.kill(-pgid, signal);
+  } catch { /* already gone */ }
+}
+
+// The pids whose real uid is `uid`, from /proc (zombies left out: they run
+// nothing and wait for their parent).
+export async function listProcesses(uid) {
+  const out = [];
+  for (const name of await fs.promises.readdir('/proc')) {
+    if (!/^\d+$/.test(name)) continue;
+    let status;
     try {
-      process.kill(-pgid, signal);
-    } catch { /* already gone */ }
-    return Promise.resolve();
-  }
-  return new Promise((resolve) => {
-    let helper;
-    try {
-      helper = spawn(process.execPath, ['-e', 'try { process.kill(-Number(process.argv[1]), process.argv[2]); } catch {}', String(pgid), signal], {
-        uid, gid, cwd: '/', env: {}, stdio: 'ignore',
-      });
+      status = await fs.promises.readFile(`/proc/${name}/status`, 'utf8');
     } catch {
-      return resolve();
+      continue; // gone meanwhile
     }
-    helper.once('error', () => resolve());
-    helper.once('exit', () => resolve());
-  });
+    const real = /^Uid:\s+(\d+)/m.exec(status)?.[1];
+    const state = /^State:\s+(\S)/m.exec(status)?.[1];
+    if (Number(real) === uid && state !== 'Z' && state !== 'X') out.push(Number(name));
+  }
+  return out;
+}
+
+const killPid = (pid) => {
+  try {
+    process.kill(pid, 'SIGKILL');
+  } catch { /* gone, or not ours to kill: the re-check tells */ }
+};
+
+// Kills every process of `uid` and checks again until none is left or
+// `waitMs` has passed. null when they are gone, else what is wrong.
+export async function sweepUser(uid, { list = listProcesses, kill = killPid, waitMs = 2000 } = {}) {
+  const deadline = Date.now() + waitMs;
+  for (;;) {
+    let pids;
+    try {
+      pids = await list(uid);
+    } catch (err) {
+      return `cannot list the agent's processes: ${err.message}`;
+    }
+    if (!pids.length) return null;
+    if (Date.now() >= deadline) return `agent processes still running after the round: ${pids.slice(0, 20).join(', ')}`;
+    for (const pid of pids) kill(pid);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
 }
 
 // Runs one prompt turn of `agent.command` in `workdir`. Never throws for the
 // agent's failures: they come back as `error` with stopReason "error".
-export async function runAgent({ agent, workdir, prompt, sessionId = null, runDir, home, uid = null, gid = null, graceSeconds = 30 }) {
+// `processes` is for tests: { separate, sweep } override whether the round
+// counts as run under another uid and the sweep that follows it.
+export async function runAgent({ agent, workdir, prompt, sessionId = null, runDir, home, uid = null, gid = null, graceSeconds = 30, processes = {} }) {
+  const { separate = uid !== null && uid !== process.getuid(), sweep = sweepUser } = processes;
   const startedAt = new Date().toISOString();
   fs.mkdirSync(runDir, { recursive: true, mode: 0o700 });
   fs.chmodSync(runDir, 0o700);
@@ -118,7 +149,13 @@ export async function runAgent({ agent, workdir, prompt, sessionId = null, runDi
   const stderrLog = cappedFile(path.join(runDir, 'stderr.log'), STDERR_MAX, '\n[stderr truncated]\n');
   const result = { stopReason: 'error', text: '', sessionId, error: null };
   try {
-    await converse();
+    if (await converse() && separate) {
+      const problem = await sweep(uid);
+      if (problem) {
+        result.stopReason = 'error';
+        result.error = result.error ? `${result.error}; ${problem}` : problem;
+      }
+    }
   } finally {
     await Promise.all([transcript.end(), stderrLog.end()]);
     const { stopReason, error } = result;
@@ -153,7 +190,7 @@ export async function runAgent({ agent, workdir, prompt, sessionId = null, runDi
       });
     } catch (err) {
       result.error = `cannot start the agent: ${err.message}`;
-      return;
+      return false;
     }
 
     let exit = null;
@@ -256,11 +293,11 @@ export async function runAgent({ agent, workdir, prompt, sessionId = null, runDi
       if (settle) await within(exited, settle);
       if (child.pid !== undefined) {
         if (!exit && term) {
-          await signalGroup(child.pid, 'SIGTERM', uid, gid);
+          signalGroup(child.pid, 'SIGTERM');
           await within(exited, grace);
         }
         // Whatever is left in the group, the leader included if it held on.
-        await signalGroup(child.pid, 'SIGKILL', uid, gid);
+        signalGroup(child.pid, 'SIGKILL');
         await within(exited, 2000);
       }
       for (const stream of [child.stdin, child.stdout, child.stderr]) stream.destroy();
@@ -281,6 +318,7 @@ export async function runAgent({ agent, workdir, prompt, sessionId = null, runDi
       result.error = exit && !killedForTime ? exitMessage(exit, stderrTail) : err.message;
       await stop({ settle: 0, term: !killedForTime });
     }
+    return true;
   }
 }
 
@@ -328,7 +366,14 @@ function ensureDir(dir, mode) {
 
 export function makeAgentRunner({ settings, ids, unsafeSameUser, home, workBase, runsDir, log = (m) => console.error(`[pagepolish] ${m}`) }) {
   const ready = Boolean(ids) || Boolean(unsafeSameUser);
-  ensureDir(workBase, 0o2770);
+  // The agent's group may pass through to the workdir it is given (2770, an
+  // unguessable name) but not list the others.
+  ensureDir(workBase, 0o2710);
+  try {
+    fs.chmodSync(workBase, 0o2710);
+  } catch (err) {
+    log(`cannot set the mode of ${workBase}: ${err.message}`);
+  }
   ensureDir(home, 0o2770);
   ensureDir(runsDir, 0o700);
   let queue = Promise.resolve();

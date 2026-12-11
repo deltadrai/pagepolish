@@ -4,7 +4,8 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { canRunAs, checkAgentUser, makeAgentRunner, runAgent } from '../../src/agent/run.mjs';
+import { spawn } from 'node:child_process';
+import { canRunAs, checkAgentUser, listProcesses, makeAgentRunner, runAgent, sweepUser } from '../../src/agent/run.mjs';
 import { tmpDir } from '../helpers.mjs';
 
 const FAKE = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'fake-acp-agent.mjs');
@@ -135,7 +136,6 @@ test('runAgent kills an agent that ignores the time limit, with its children', a
     process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);`;
   const agent = { command: [process.execPath, '-e', script], env: [], timeLimit: 1 };
   const started = Date.now();
-  // With ids given, signals go through a helper started as that uid.
   const result = await runAgent({ agent, workdir, prompt: 'x', sessionId: null, runDir, home, uid: process.getuid(), gid: process.getgid(), graceSeconds: 1 });
   assert.ok(Date.now() - started < 6000);
   assert.equal(result.stopReason, 'error');
@@ -238,7 +238,8 @@ test('AgentRunner prepares, runs one round at a time, warns when unsafe, discard
   const { r, logs, data } = runner(t, { agent });
   assert.equal(r.ready, true);
   assert.equal(r.reason, null);
-  assert.equal(fs.statSync(path.join(data, 'work', 'runs')).mode & 0o7777, 0o2770);
+  // The agent's group may pass through to its own workdir but not list the others.
+  assert.equal(fs.statSync(path.join(data, 'work', 'runs')).mode & 0o7777, 0o2710);
   assert.equal(fs.statSync(path.join(data, 'work', 'agent-home')).mode & 0o7777, 0o2770);
   assert.equal(fs.statSync(path.join(data, 'server', 'runs')).mode & 0o7777, 0o700);
 
@@ -246,6 +247,7 @@ test('AgentRunner prepares, runs one round at a time, warns when unsafe, discard
   fs.writeFileSync(path.join(from, 'index.html'), 'old');
   const one = await r.prepare({ from, files: null });
   const two = await r.prepare({ from, files: ['index.html'] });
+  assert.equal(fs.statSync(one.dir).mode & 0o7777, 0o2770);
   assert.equal(path.dirname(one.dir), path.join(data, 'work', 'runs'));
   const [a, b] = await Promise.all([
     r.run({ workdir: one.dir, prompt: 'one', sessionId: null, runName: 'rev1-1' }),
@@ -278,4 +280,61 @@ test('AgentRunner with an agent user does not warn', async (t) => {
   const result = await r.run({ workdir: dir, prompt: 'x', sessionId: null, runName: 'r' });
   assert.equal(result.text, 'ok');
   assert.deepEqual(logs, []);
+});
+
+test('listProcesses finds processes by their real uid in /proc', async () => {
+  const mine = await listProcesses(process.getuid());
+  assert.ok(mine.includes(process.pid));
+  assert.deepEqual(await listProcesses(2 ** 31 - 2), []);
+});
+
+test('sweepUser kills every process of the agent uid and checks they are gone', async () => {
+  const child = spawn('sleep', ['60'], { stdio: 'ignore' });
+  await new Promise((resolve) => child.once('spawn', resolve));
+  const gone = new Promise((resolve) => child.once('exit', resolve));
+  const lists = [];
+  // Only the sleep counts as the agent's, so the test runner survives.
+  const list = async (uid) => {
+    lists.push(uid);
+    return alive(child.pid) && child.exitCode === null && child.signalCode === null ? [child.pid] : [];
+  };
+  assert.equal(await sweepUser(4242, { list }), null);
+  await gone;
+  assert.equal(child.signalCode, 'SIGKILL');
+  assert.ok(lists.length >= 2 && lists.every((u) => u === 4242), 'listed again after the kill');
+});
+
+test('sweepUser reports survivors and a failed scan', async () => {
+  const killed = [];
+  const stubborn = await sweepUser(4242, { list: async () => [999999], kill: (pid) => killed.push(pid), waitMs: 200 });
+  assert.match(stubborn, /still running.*999999/);
+  assert.ok(killed.length >= 1 && killed.every((pid) => pid === 999999));
+  const broken = await sweepUser(4242, { list: async () => { throw new Error('no /proc'); }, kill: () => {}, waitMs: 200 });
+  assert.match(broken, /cannot list.*no \/proc/);
+});
+
+test('runAgent sweeps after a round under another uid and fails the round if anything survives', async () => {
+  const { workdir, home, runDir } = setup();
+  const { agent } = fake([{ say: 'ok' }]);
+  const swept = [];
+  // processes.sweep stands in for sweepUser; separate forces the separate-uid case.
+  const run = (sweep) => runAgent({ agent, workdir, prompt: 'x', sessionId: null, runDir, home, uid: process.getuid(), gid: process.getgid(), processes: { separate: true, sweep } });
+  const clean = await run(async (uid) => { swept.push(uid); return null; });
+  assert.deepEqual(swept, [process.getuid()]);
+  assert.equal(clean.error, null);
+  assert.equal(clean.stopReason, 'end_turn');
+  const dirty = await run(async () => 'agent processes still running: 123');
+  assert.equal(dirty.stopReason, 'error');
+  assert.match(dirty.error, /still running: 123/);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(runDir, 'result.json'), 'utf8')).stopReason, 'error');
+});
+
+test('runAgent never sweeps as the server\'s own uid', async () => {
+  const { workdir, home, runDir } = setup();
+  const { agent } = fake([{ say: 'ok' }]);
+  let swept = false;
+  const sweep = async () => { swept = true; return null; };
+  await runAgent({ agent, workdir, prompt: 'x', sessionId: null, runDir, home, uid: null, gid: null, processes: { sweep } });
+  await runAgent({ agent, workdir, prompt: 'x', sessionId: null, runDir, home, uid: process.getuid(), gid: process.getgid(), processes: { sweep } });
+  assert.equal(swept, false);
 });

@@ -204,6 +204,14 @@ test('parseSettings validates [agent]', () => {
     throwsConfig(() => parseSettings(`${ROLES}[agent]\ncommand = ${command}\n`), 'agent.command');
   }
   throwsConfig(() => parseSettings(`${ROLES}[agent]\nenv = "X"\n`), 'agent.env');
+  for (const name of ['PAGEPOLISH_OIDC_CLIENT_SECRET', 'PAGEPOLISH_X']) {
+    throwsConfig(() => parseSettings(`${ROLES}[agent]\nenv = ["MISTRAL_API_KEY", "${name}"]\n`), 'agent.env', name);
+  }
+  for (const name of ['', '1X', 'A-B', 'A B', 'A=B', 'Ä']) {
+    throwsConfig(() => parseSettings(`${ROLES}[agent]\nenv = ["${name}"]\n`), 'agent.env', JSON.stringify(name));
+  }
+  assert.deepEqual(parseSettings(`${ROLES}[agent]\nenv = ["_X", "http_proxy", "VIBE_HOME2", "PAGEPOLISHX"]\n`).agent.env,
+    ['_X', 'http_proxy', 'VIBE_HOME2', 'PAGEPOLISHX']);
   for (const t of ['0', '-1', '"900"', '1.5']) {
     throwsConfig(() => parseSettings(`${ROLES}[agent]\ntime_limit = ${t}\n`), 'agent.time_limit');
   }

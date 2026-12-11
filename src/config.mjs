@@ -161,6 +161,15 @@ function parseAgent(doc) {
   }
   const env = raw.env ?? [];
   if (!isStringList(env)) throw new ConfigError('pagepolish.toml: agent.env must be a list of strings');
+  for (const name of env) {
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
+      throw new ConfigError(`pagepolish.toml: agent.env entry ${JSON.stringify(name)} is not an environment variable name`);
+    }
+    // pagepolish's own settings and secrets never reach the agent.
+    if (name.startsWith('PAGEPOLISH_')) {
+      throw new ConfigError(`pagepolish.toml: agent.env entry ${JSON.stringify(name)}: PAGEPOLISH_ variables are never passed to the agent`);
+    }
+  }
   const timeLimit = raw.time_limit ?? 900;
   if (!Number.isSafeInteger(timeLimit) || timeLimit < 1) {
     throw new ConfigError('pagepolish.toml: agent.time_limit must be a positive integer (seconds)');
