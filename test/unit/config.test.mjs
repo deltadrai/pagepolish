@@ -332,6 +332,13 @@ test('credential entries: malformed entries never leak token text into the label
   throwsConfig(() => withCreds('https://u:1234/abc@git.example.com'), 'entry 1', 'git.example.com');
 });
 
+test('credential entries: the label stops at a colon (a port that is really a token); IPv6 hosts stay readable', () => {
+  assert.throws(() => withCreds('https://bot@git.example.com:zq7TOKEN'), (e) =>
+    e instanceof ConfigError && e.message.includes('entry 1 (git.example.com)') && !e.message.includes('zq7'));
+  assert.throws(() => withCreds('https://bot@[::1:zq7TOKEN'), (e) => e instanceof ConfigError && !e.message.includes('zq7'));
+  throwsConfig(() => withCreds('http://u:t@[::1]:8080/path'), 'entry 1 ([::1])');
+});
+
 test('credential entries: an unencoded @ in the token is refused (percent-encode it as %40)', () => {
   throwsConfig(() => withCreds('https://u:p@ss@git.example.com'), 'entry 1', '%40');
   assert.equal(withCreds('https://u:p%40ss@git.example.com').gitCredentials, 'https://u:p%40ss@git.example.com');

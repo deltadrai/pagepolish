@@ -72,9 +72,14 @@ const LOOPBACK = new Set(['127.0.0.1', '[::1]', 'localhost']);
 // The host as written: the raw text after the last @ up to the first / ? #.
 // Never the parsed host or userinfo: for a malformed entry the parser puts
 // token text there. No @, no label.
+// It also stops at a colon: "user@host:token" is not a port. An IPv6 literal
+// ([::1]) is kept up to its closing bracket; an unclosed one gets no label.
 function hostLabel(entry) {
   const at = entry.lastIndexOf('@');
-  return at < 0 ? '' : entry.slice(at + 1).split(/[/?#]/)[0];
+  if (at < 0) return '';
+  const rest = entry.slice(at + 1).split(/[/?#]/)[0];
+  if (rest.startsWith('[')) return rest.includes(']') ? rest.slice(0, rest.indexOf(']') + 1) : '';
+  return rest.split(':')[0];
 }
 
 function checkCredentials(value) {
