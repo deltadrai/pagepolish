@@ -174,10 +174,44 @@ test('isRisky: the tokens', () => {
   assert.equal(isRisky('a.css', 'p { color: red }', '@import "//evil.example/a.css";'), true);
 });
 
-test('isRisky: changed targets count as new ones', () => {
-  assert.equal(isRisky('a.html', '<a href="https://a.example/">a</a>', '<a href="https://evil.example/">a</a>'), true);
-  assert.equal(isRisky('a.html', '<img src=x onerror="a()">', '<img src=x onerror="steal()">'), true);
-  assert.equal(isRisky('a.html', '<a href="javascript:a()">a</a>', '<a href="javascript:steal()">a</a>'), true);
+test('isRisky: a new host, new handler code or a new javascript: body is risky', () => {
+  const P = (before, after) => isRisky('a.html', before, after);
+  assert.equal(P('<a href="https://a.example/">a</a>', '<a href="https://evil.example/">a</a>'), true);
+  assert.equal(P('<img src=x onerror="a()">', '<img src=x onerror="steal()">'), true);
+  assert.equal(P('<a href="javascript:a()">a</a>', '<a href="javascript:steal()">a</a>'), true);
+  // Not risky: the same host with another path, a link's text, a handler
+  // untouched, an edit far from any code.
+  assert.equal(P('<a href="https://a.example/x">a</a>', '<a href="https://a.example/y/z?q=1#f">a</a>'), false);
+  assert.equal(P('<img src="https://a.example/x.png">', '<img src="https://a.example/x.png\'@evil.example/x.png">'), false, 'the "@" is in the path: the host is a.example');
+  assert.equal(P('<a href="https://a.example/">a</a>', '<a href="https://a.example/">a link</a>'), false);
+  assert.equal(P('<p onclick="a()">x</p>', '<p onclick="a()" >x</p>'), false, 'same code');
+  const filler = '<p>' + 'lorem ipsum '.repeat(200) + '</p>';
+  const page = (text) => `<button onclick="buy()">b</button>${filler}<p>${text}</p><a href="javascript:void(0)">x</a>`;
+  assert.equal(P(page('old text'), page('new text')), false, 'more than 2000 characters after the handler, before the link');
+  assert.equal(P('<p onclick="a()">x</p><p>old</p>', '<p onclick="a()">x</p><p>new</p>'), true, 'within reach of a handler counts as its code');
+});
+
+test('isRisky: bypasses of the target comparison found in review', () => {
+  const P = (before, after) => isRisky('a.html', before, after);
+  // A javascript: body that grows past a "(".
+  assert.equal(P('<a href="javascript:void(0)">a</a>', `<a href="javascript:void(eval(atob('c3RlYWwoKQ==')))">a</a>`), true);
+  // Handler code hidden behind character references of quotes.
+  assert.equal(P('<button onclick="track(&quot;buy&quot;)">b</button>', '<button onclick="track(&quot;);fetch(atob(&quot;Ly9ldmlsLmV4YW1wbGU=&quot;));(&quot;)">b</button>'), true);
+  assert.equal(P(`<button onclick='track(&#39;buy&#39;)'>b</button>`, `<button onclick='track(&#39;);steal();(&#39;)'>b</button>`), true);
+  // A host changed with whitespace inside the URL.
+  assert.equal(P('<img src="https://a.example/x.png">', '<img src="ht\ttps:/\t/evil.example/x.png">'), true);
+  // Swaps: one URL or "//" gone, another added.
+  assert.equal(P('<p>a</p><a href="https://a.example/">a</a>', '<p>a</p><a href="/x">a</a><img src="h\tttps:/\t/evil.example/a.png">'), true);
+  assert.equal(P('<p>a // b</p>', '<p>a b</p><img src="/\t/evil.example/a.png">'), true);
+  // Another host behind userinfo.
+  for (const tail of ["'@evil.example/", '>@evil.example/', '(@evil.example/']) {
+    assert.equal(P('<a href="https://partner.example">p</a>', `<a href="https://partner.example${tail}">p</a>`), true, tail);
+  }
+  assert.equal(P('<iframe src="https://www.youtube-nocookie.com"></iframe>', '<iframe src="https://www.youtube-nocookie.com(@evil.example/"></iframe>'), true);
+  assert.equal(P('<link rel=stylesheet href="https://cdn.example/a.css">', `<link rel=stylesheet href="https://cdn.example'@evil.example/a.css">`), true);
+  // A second URL in a whitespace-separated list.
+  assert.equal(P('<p>a</p>', '<p>a</p><a href="a.html" ping="/a https:evil.example/b">x</a>'), true);
+  assert.equal(P('<p>a</p>', '<p>a</p><img srcset="a.png 1x,https:evil.example/b.png 2x">'), true);
 });
 
 test('isRisky: bypasses found in review', () => {
@@ -203,7 +237,8 @@ test('isRisky stays fast on hostile input (the agent writes it)', () => {
   const M = 1 << 20;
   const started = Date.now();
   for (const text of ['<meta '.repeat(M / 6), '<link rel='.repeat(M / 10), 'a.'.repeat(M / 2), '<a onx="'.repeat(M / 8), '<script>'.repeat(M / 8),
-    '//'.repeat(M / 2), '&#47;'.repeat(M / 5), 'url( '.repeat(M / 5), '\\2f'.repeat(M / 3), '<a onx=1 '.repeat(M / 9)]) {
+    '//'.repeat(M / 2), '&#47;'.repeat(M / 5), 'url( '.repeat(M / 5), '\\2f'.repeat(M / 3), '<a onx=1 '.repeat(M / 9),
+    'https:'.repeat(M / 6), 'h t t p s :'.repeat(M / 11), 'a@'.repeat(M / 2), 'javascript:'.repeat(M / 11)]) {
     isRisky('a.html', '', text);
   }
   assert.ok(Date.now() - started < 3000, `took ${Date.now() - started} ms`);

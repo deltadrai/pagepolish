@@ -143,19 +143,16 @@ const SCRIPT_REGION = /<script\b[\s\S]*?(?:<\/script\s*>|$)/gi;
 
 // Counted in the squashed text: any count going up is risky.
 export const RISKY_TOKENS = ['<script', '<iframe', '<frame', '<object', '<embed', '<base', '<form', '<meta', '<link', 'srcdoc'];
-// A scheme only starts where no scheme character comes before it ("views:" is
-// not "ws:"); browsers strip the whitespace and controls squashing deletes.
-const SCHEME = String.raw`(?<![a-z0-9+.\-])(?:javascript|vbscript|https?|wss?|ftp):|(?<![a-z0-9+.\-])data:text/html`;
-const RISKY_COUNTED = [new RegExp(SCHEME, 'g'), /[/\\]{2}/g]; // "/\" is "//" to a browser
+const SLASH_PAIR = /[/\\]{2}/g; // "/\" is "//" to a browser
 
-// Compared as a multiset in the collapsed text, so changing a handler's code
-// or a link's target counts as adding one.
-const TAIL = `[^\\s"'()<>]*`;
-const RISKY_TARGETS = [
-  /(?<=[\s/"'])on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'>]*)/g,
-  new RegExp(`(?:${SCHEME})${TAIL}`, 'g'),
-  new RegExp(`[/\\\\]{2}${TAIL}`, 'g'),
-];
+// Schemes are found in the collapsed text (whitespace runs as one space): a
+// scheme starts where no scheme character comes before it ("views:" is not
+// "ws:", but " https:" in a ping or srcset list is), and may have a space
+// between any two letters (a browser deletes tabs and newlines in URLs).
+const spaced = (word) => [...word].map((c) => c.replace(/[/.]/g, '\\$&')).join(' ?');
+const schemes = (words) => new RegExp(`(?<![a-z0-9+.\\-])(?:${words.map(spaced).join('|')})`, 'g');
+const URL_SCHEME = schemes(['https:', 'http:', 'wss:', 'ws:', 'ftp:']);
+const CODE_SCHEME = schemes(['javascript:', 'vbscript:', 'data:text/html']);
 
 const NAMED = { colon: ':', tab: '\t', newline: '\n', sol: '/', bsol: '\\', lpar: '(', rpar: ')', quot: '"', apos: "'", lt: '<', gt: '>', amp: '&' };
 const codePoint = (n, fallback) => (n <= 0x10ffff ? String.fromCodePoint(n) : fallback);
@@ -181,31 +178,141 @@ function count(text, token) {
   return n;
 }
 
-// Every count and target of one reading of the text, as "kind:value" -> n.
-function riskyTally(text, css) {
-  const decoded = decode(text, css);
-  const squashed = decoded.replace(SPACE, '');
-  const collapsed = decoded.replace(SPACE, ' ');
+// One reading of the text: decoded and lowercased, whitespace and controls
+// collapsed to one space, and squashed out, with where each collapsed
+// position lands in the squashed text.
+function reading(text, css) {
+  const collapsed = decode(text, css).replace(SPACE, ' ');
+  const squashed = collapsed.replaceAll(' ', '');
+  const toSquashed = new Int32Array(collapsed.length + 1);
+  for (let i = 0, k = 0; i <= collapsed.length; i++) {
+    toSquashed[i] = k;
+    if (collapsed[i] !== ' ') k++;
+  }
+  return { collapsed, squashed, toSquashed };
+}
+
+// Every count of one reading, as token -> n.
+function counts({ collapsed, squashed }) {
   const tally = new Map();
-  const add = (key, n = 1) => tally.set(key, (tally.get(key) ?? 0) + n);
-  for (const token of RISKY_TOKENS) add(`count:${token}`, count(squashed, token));
-  RISKY_COUNTED.forEach((re, i) => add(`count:${i}`, (squashed.match(re) ?? []).length));
-  for (const re of RISKY_TARGETS) for (const m of collapsed.match(re) ?? []) add(`target:${m}`);
+  for (const token of RISKY_TOKENS) tally.set(token, count(squashed, token));
+  tally.set('//', (squashed.match(SLASH_PAIR) ?? []).length);
+  tally.set('scheme', (collapsed.match(URL_SCHEME) ?? []).length + (collapsed.match(CODE_SCHEME) ?? []).length);
   return tally;
 }
 
+// Where a host starts in the squashed text: after a run of slashes ("/\" is "//").
+const SLASH_RUN = /[/\\]{2,}/g;
+const ENDS_AUTHORITY = new Set(['/', '\\', '?', '#']);
+const ENDS_VALUE = new Set(['"', "'", '(', ')', '<', '>', ',', ';']);
+const HOST_MAX = 256;
+
+// The hosts of every URL in the squashed text, as host -> n. Two readings
+// per URL: the authority cut at the end of an attribute value, and (as a URL
+// parser does, quotes being userinfo) cut only at / \ ? #; then the part
+// after the last "@". Linear: next-stop and last-"@" tables, no rescans.
+function hosts({ collapsed, squashed: text, toSquashed }) {
+  const n = text.length;
+  const nextEnd = new Int32Array(n + 1);
+  const nextStop = new Int32Array(n + 1);
+  nextEnd[n] = n;
+  nextStop[n] = n;
+  for (let i = n - 1; i >= 0; i--) {
+    nextEnd[i] = ENDS_AUTHORITY.has(text[i]) ? i : nextEnd[i + 1];
+    nextStop[i] = ENDS_VALUE.has(text[i]) ? i : nextStop[i + 1];
+  }
+  const lastAt = new Int32Array(n);
+  for (let i = 0, at = -1; i < n; i++) {
+    if (text[i] === '@') at = i;
+    lastAt[i] = at;
+  }
+  const tally = new Map();
+  const add = (start, end) => {
+    const host = end - start > HOST_MAX ? `${text.slice(start, start + HOST_MAX)}…` : text.slice(start, end);
+    tally.set(host, (tally.get(host) ?? 0) + 1);
+  };
+  const afterAt = (start, end) => (end > start && lastAt[end - 1] >= start ? lastAt[end - 1] + 1 : start);
+  const starts = [];
+  for (const m of collapsed.matchAll(URL_SCHEME)) {
+    let p = toSquashed[m.index + m[0].length];
+    while (text[p] === '/' || text[p] === '\\') p++;
+    starts.push(p);
+  }
+  for (const m of text.matchAll(SLASH_RUN)) starts.push(m.index + m[0].length);
+  for (const p of starts) {
+    const valueEnd = Math.min(nextEnd[p], nextStop[p]);
+    add(afterAt(p, valueEnd), valueEnd);
+    const urlEnd = nextEnd[p];
+    const start = afterAt(p, urlEnd);
+    add(start, Math.min(nextStop[start], urlEnd));
+  }
+  return tally;
+}
+
+// Code: event handlers (refinement ii's boundary) and javascript:,
+// vbscript:, data:text/html (whitespace inside allowed, refinement i's
+// boundary), each with the next CODE_SPAN characters of the collapsed text,
+// squashed. A fragment of `after` that `before` does not have is new code.
+const CODE_SPAN = 2000;
+const CODE_MAX = 1000;
+const CODE_AT = [/(?<=[\s/"'`])on[a-z]+\s*=/g, CODE_SCHEME];
+
+function codeAt(text) {
+  const out = [];
+  for (const re of CODE_AT) {
+    for (const m of text.matchAll(re)) out.push({ p: m.index, reach: Math.max(m.index + m[0].length, m.index + CODE_SPAN) });
+  }
+  return out;
+}
+
+const fragment = (text, p) => text.slice(p, p + CODE_SPAN).replace(SPACE, '');
+
+// Compares the code fragments of the collapsed texts as multisets. A fragment
+// wholly inside the common prefix or the common suffix of the two texts is in
+// both (same characters, same boundary character before it), so only the
+// fragments that reach into the edited part are built and compared: linear,
+// and an edit far from any code costs nothing. Over CODE_MAX of them → new.
+function newCode(before, after) {
+  const max = Math.min(before.length, after.length);
+  let pre = 0;
+  while (pre < max && before[pre] === after[pre]) pre++;
+  let suf = 0;
+  while (suf < max - pre && before[before.length - 1 - suf] === after[after.length - 1 - suf]) suf++;
+  const near = (text) => codeAt(text).filter(({ p, reach }) => !(reach <= pre || p - 1 >= text.length - suf));
+  const changed = near(after);
+  if (!changed.length) return false;
+  const old = near(before);
+  if (changed.length > CODE_MAX || old.length > CODE_MAX) return true;
+  const have = new Map();
+  for (const { p } of old) {
+    const f = fragment(before, p);
+    have.set(f, (have.get(f) ?? 0) + 1);
+  }
+  for (const { p } of changed) {
+    const f = fragment(after, p);
+    const n = have.get(f) ?? 0;
+    if (!n) return true;
+    have.set(f, n - 1);
+  }
+  return false;
+}
+
+const grew = (before, after) => [...after].some(([key, n]) => n > (before.get(key) ?? 0));
+
 // True when the change of `file` from `before` to `after` is risky: a script
 // file changed, a <script> element changed or was added, a risky token occurs
-// more often, or a handler or URL target is new. Read twice, with and
-// without CSS escapes decoded ("\2f" is "/" in CSS, "/\e" is "//" in a URL).
+// more often, a URL host occurs more often, or there is new handler or
+// javascript: code. Read twice, with and without CSS escapes decoded ("\2f"
+// is "/" in CSS, "/\e" is "//" in a URL).
 export function isRisky(file, before, after) {
   if (before === after) return false;
   if (SCRIPT_FILE.test(file)) return true;
   const regions = (text) => text.match(SCRIPT_REGION) ?? [];
   if (JSON.stringify(regions(before)) !== JSON.stringify(regions(after))) return true;
   for (const css of [false, true]) {
-    const old = riskyTally(before, css);
-    for (const [key, n] of riskyTally(after, css)) if (n > (old.get(key) ?? 0)) return true;
+    const [b, a] = [before, after].map((text) => reading(text, css));
+    if (grew(counts(b), counts(a)) || grew(hosts(b), hosts(a))) return true;
+    if (newCode(b.collapsed, a.collapsed)) return true;
   }
   return false;
 }
