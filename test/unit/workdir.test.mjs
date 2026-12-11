@@ -130,6 +130,23 @@ test('diffWorkdir: a file replaced by a link is special and deleted', async () =
   assert.deepEqual(diff.modified, []);
 });
 
+// The agent writes the workdir and the server reads what changed into
+// memory: a file over 10 MiB is not read but refused like a special file.
+test('diffWorkdir: a file over 10 MiB is special, not read', async () => {
+  const from = source();
+  const { dir, snapshot } = await prepareWorkdir({ base: tmpDir('base-'), from, files: null });
+  const MAX = 10 * 1024 * 1024;
+  fs.writeFileSync(path.join(dir, 'limit.txt'), '');
+  fs.truncateSync(path.join(dir, 'limit.txt'), MAX); // sparse: no disk used
+  fs.writeFileSync(path.join(dir, 'huge.txt'), '');
+  fs.truncateSync(path.join(dir, 'huge.txt'), MAX + 1);
+  fs.truncateSync(path.join(dir, 'index.html'), 2 * 1024 * 1024 * 1024);
+  const diff = await diffWorkdir(dir, snapshot);
+  assert.deepEqual(diff.added, ['limit.txt']);
+  assert.deepEqual(diff.special, ['huge.txt', 'index.html']);
+  assert.deepEqual(diff.modified, []);
+});
+
 test('applyChanges writes, creates and deletes files', async () => {
   const dir = tmpDir('target-');
   fs.writeFileSync(path.join(dir, 'a.html'), 'old');

@@ -10,6 +10,8 @@ import path from 'node:path';
 
 const DIR_MODE = 0o2770;
 const FILE_MODE = 0o660;
+// What changed is read into the server's memory: a larger file is refused unread.
+const CHANGED_FILE_MAX = 10 * 1024 * 1024;
 
 const sha1 = (data) => crypto.createHash('sha1').update(data).digest('hex');
 const hidden = (rel) => rel.split('/').some((segment) => segment.startsWith('.'));
@@ -104,7 +106,8 @@ const unreadable = (err) => err.code === 'EACCES' || err.code === 'EPERM' || err
 
 // What changed in `dir` against `snapshot`. Dotfiles and dot-directories go
 // into `dotfiles` (not looked into), anything neither a regular file nor a
-// directory (symlink, fifo, socket, device) or unreadable into `special`.
+// directory (symlink, fifo, socket, device), unreadable or over
+// CHANGED_FILE_MAX into `special`.
 export async function diffWorkdir(dir, snapshot) {
   const result = { modified: [], added: [], deleted: [], dotfiles: [], special: [] };
   const seen = new Set();
@@ -128,6 +131,10 @@ export async function diffWorkdir(dir, snapshot) {
       } else {
         let data;
         try {
+          if ((await fs.lstat(path.join(dir, child))).size > CHANGED_FILE_MAX) {
+            result.special.push(child);
+            continue;
+          }
           data = await readRegular(path.join(dir, child));
         } catch (err) {
           if (!unreadable(err)) throw err;
