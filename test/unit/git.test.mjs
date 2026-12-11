@@ -128,3 +128,30 @@ test('publishReview reports a conflict in English', async () => {
   sh('git', ['push', '-q', 'origin', 'HEAD'], other);
   await assert.rejects(publishReview(site, review), (e) => e.code === 'CONFLICT' && /no longer fits on main/.test(e.message));
 });
+
+test('a rejected credential (401) leaves the credentials file untouched; fixing the file fixes the next call', async () => {
+  const root = tmpDir('srv-');
+  bareRepo('proj', { 'index.html': 'x\n' }, { root });
+  const server = await gitHttpServer(root, { auth: { user: 'u', password: 'secret' } });
+  try {
+    const dataDir = tmpDir('data-');
+    const host = new URL(server.url).host;
+    const file = path.join(dataDir, 'server', 'git-credentials');
+    configureGit({ dataDir, credentials: `http://u:wrong@${host}`, author: AUTHOR });
+    const before = fs.readFileSync(file);
+    await assert.rejects(git(['ls-remote', `${server.url}/proj.git`], dataDir), /failed/);
+    await assert.rejects(git(['ls-remote', `${server.url}/proj.git`], dataDir), /failed/);
+    assert.deepEqual(fs.readFileSync(file), before);
+
+    // e.g. the operator fixes the token and the server is restarted or reconfigured
+    configureGit({ dataDir, credentials: `http://u:secret@${host}`, author: AUTHOR });
+    assert.match(await git(['ls-remote', `${server.url}/proj.git`], dataDir), /refs\/heads\/main/);
+    // a stale rejection afterwards still cannot erase the good line
+    const good = fs.readFileSync(file);
+    await git(['ls-remote', `${server.url}/proj.git`], dataDir);
+    assert.deepEqual(fs.readFileSync(file), good);
+  } finally {
+    configureGit({ dataDir: tmpDir('data-'), credentials: '', author: AUTHOR });
+    await server.close();
+  }
+});

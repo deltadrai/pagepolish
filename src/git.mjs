@@ -58,7 +58,9 @@ function gitEnv() {
     env.GIT_CONFIG_KEY_0 = 'credential.helper';
     env.GIT_CONFIG_VALUE_0 = '';
     env.GIT_CONFIG_KEY_1 = 'credential.helper';
-    env.GIT_CONFIG_VALUE_1 = `store --file=${shellQuote(state.credentialsFile)}`;
+    // Get only: on a 401 git sends "reject" and the stock store helper would
+    // erase the line, leaving every later call without credentials.
+    env.GIT_CONFIG_VALUE_1 = `!f() { test "$1" = get && git credential-store --file=${shellQuote(state.credentialsFile)} get; }; f`;
   }
   return env;
 }

@@ -20,6 +20,10 @@ export class StateRepo {
     this.timer = null;
     this.lastReport = null;
     this.tmpCounter = 0;
+    // True while a git operation owns the working tree. Writes made meanwhile
+    // wait in `pending` (abs path -> JSON text) and reach the disk when it ends.
+    this.busy = false;
+    this.pending = new Map();
   }
 
   // ---- files ----
@@ -34,8 +38,10 @@ export class StateRepo {
   }
 
   readJson(rel, fallback) {
+    const abs = this.#abs(rel);
+    if (this.pending.has(abs)) return JSON.parse(this.pending.get(abs));
     try {
-      return JSON.parse(fs.readFileSync(this.#abs(rel), 'utf8'));
+      return JSON.parse(fs.readFileSync(abs, 'utf8'));
     } catch (error) {
       if (error.code === 'ENOENT') return fallback;
       throw error;
@@ -43,24 +49,50 @@ export class StateRepo {
   }
 
   // Atomic and private. The temporary file lives inside .git, so a commit that
-  // runs in parallel can never pick up a half-written file.
+  // runs in parallel can never pick up a half-written file. While git is
+  // working on the tree (a rebase would refuse, or an abort would discard, a
+  // file that changes under it) the write is held back and readJson/list
+  // already serve it; it reaches the disk the moment the git step ends.
   writeJson(rel, value) {
-    const file = this.#abs(rel);
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    const tmp = path.join(this.dir, '.git', `write-${process.pid}-${this.tmpCounter++}.tmp`);
-    fs.writeFileSync(tmp, JSON.stringify(value, null, 2) + '\n', { mode: 0o600 });
-    fs.renameSync(tmp, file);
+    const abs = this.#abs(rel);
+    const text = JSON.stringify(value, null, 2) + '\n';
     this.dirty = true;
+    if (this.busy) this.pending.set(abs, text);
+    else this.#writeFile(abs, text);
+  }
+
+  #writeFile(abs, text) {
+    fs.mkdirSync(path.dirname(abs), { recursive: true });
+    const tmp = path.join(this.dir, '.git', `write-${process.pid}-${this.tmpCounter++}.tmp`);
+    fs.writeFileSync(tmp, text, { mode: 0o600 });
+    fs.renameSync(tmp, abs);
+  }
+
+  #applyPending() {
+    for (const [abs, text] of this.pending) {
+      try {
+        this.#writeFile(abs, text);
+        this.pending.delete(abs);
+      } catch (error) {
+        this.#report(`could not write ${path.relative(this.dir, abs)}, will retry: ${error.message}`);
+      }
+    }
   }
 
   // Names in a directory of the repository (files and directories), sorted.
   list(relDir) {
+    const abs = this.#abs(relDir);
+    const names = new Set();
     try {
-      return fs.readdirSync(this.#abs(relDir)).sort();
+      for (const name of fs.readdirSync(abs)) names.add(name);
     } catch (error) {
-      if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return [];
-      throw error;
+      if (error.code !== 'ENOENT' && error.code !== 'ENOTDIR') throw error;
     }
+    for (const file of this.pending.keys()) {
+      const inside = path.relative(abs, file);
+      if (!inside.startsWith('..') && !path.isAbsolute(inside)) names.add(inside.split(path.sep)[0]);
+    }
+    return [...names].sort();
   }
 
   settingsText() {
@@ -75,7 +107,15 @@ export class StateRepo {
   // ---- git ----
 
   #run(fn) {
-    const run = this.chain.then(fn);
+    const run = this.chain.then(async () => {
+      this.busy = true;
+      try {
+        return await fn();
+      } finally {
+        this.busy = false;
+        this.#applyPending();
+      }
+    });
     this.chain = run.catch(() => {});
     return run;
   }
@@ -227,6 +267,7 @@ export class StateRepo {
     this.timer = null;
     try {
       await this.flush();
+      await this.flush(); // picks up a write that was held back during the first
     } catch (error) {
       this.#report(`final flush failed: ${error.message}`);
     }

@@ -262,3 +262,31 @@ test('log lines never contain credentials from the repository URL', async (t) =>
   assert.ok(errors.mock.calls.length >= 1);
   assert.doesNotMatch(JSON.stringify(errors.mock.calls.map((c) => c.arguments)), /s3cret/);
 });
+
+test('a write made while a rebase is running is neither lost nor lets the rebase fail', async () => {
+  const remote = bareRepo('state', { 'pagepolish.toml': 'v1\n' });
+  const dir = tmpDir('st-');
+  const s = await open(remote, dir);
+  s.writeJson('c/x.json', { v: 1 });
+  adminPush(remote, { 'pagepolish.toml': 'v2\n' }, 'admin edit'); // the pull has to rebase onto this
+  // Hold git inside the rebase, after the pull has committed and checked the tree.
+  const marker = path.join(tmpDir('hook-'), 'started');
+  const hook = path.join(dir, '.git', 'hooks', 'pre-rebase');
+  fs.writeFileSync(hook, `#!/bin/sh\ntouch '${marker}'\nsleep 0.7\n`, { mode: 0o755 });
+
+  const pulling = s.pull();
+  for (let i = 0; i < 500 && !fs.existsSync(marker); i++) await new Promise((r) => setTimeout(r, 10));
+  assert.ok(fs.existsSync(marker), 'the rebase never started');
+  s.writeJson('c/x.json', { v: 2 }); // same file the rebase replays
+  s.writeJson('c/y.json', { v: 'new' });
+  assert.deepEqual(s.readJson('c/x.json', null), { v: 2 }); // readable at once
+  assert.deepEqual(s.list('c'), ['x.json', 'y.json']);
+
+  assert.deepEqual(await pulling, { settingsChanged: true });
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, 'c/x.json'), 'utf8')), { v: 2 }); // on disk
+  assert.deepEqual(s.readJson('c/y.json', null), { v: 'new' });
+  assert.equal((await s.flush()).pushed, true);
+  assert.deepEqual(JSON.parse(sh('git', ['--git-dir', remote, 'show', 'main:c/x.json'])), { v: 2 });
+  assert.deepEqual(JSON.parse(sh('git', ['--git-dir', remote, 'show', 'main:c/y.json'])), { v: 'new' });
+  assert.equal(sh('git', ['--git-dir', remote, 'show', 'main:pagepolish.toml']), 'v2\n');
+});
