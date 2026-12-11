@@ -181,6 +181,32 @@ test('diffWorkdir: more than 50 MiB of changed files in total', async () => {
   assert.match(diff.limit, /more than 50 MiB/);
 });
 
+// Given the folder the workdir was copied from, deleted files and what
+// modified files were count too, by their size: their content is not read.
+test('diffWorkdir: deleted files and the old size of modified ones count, unread', async () => {
+  const MiB = 1024 * 1024;
+  const sized = (dir, names, size) => names.forEach((name) => {
+    fs.writeFileSync(path.join(dir, name), '');
+    fs.truncateSync(path.join(dir, name), size);
+  });
+  const from = source();
+  sized(from, ['a.bin', 'b.bin', 'c.bin'], 9 * MiB);
+  sized(from, ['m1.bin', 'm2.bin', 'm3.bin'], 9 * MiB);
+  sized(from, ['old.bin'], 11 * MiB);
+  const { dir, snapshot } = await prepareWorkdir({ base: tmpDir('base-'), from, files: null });
+  for (const name of ['a.bin', 'b.bin', 'c.bin']) fs.rmSync(path.join(dir, name));
+  for (const name of ['m1.bin', 'm2.bin', 'm3.bin', 'old.bin']) fs.writeFileSync(path.join(dir, name), 'x');
+  for (const name of ['a.bin', 'b.bin', 'c.bin', 'm1.bin', 'm2.bin', 'm3.bin', 'old.bin']) fs.chmodSync(path.join(from, name), 0);
+
+  const diff = await diffWorkdir(dir, snapshot, from);
+  assert.deepEqual(diff.modified, ['m1.bin', 'm2.bin', 'm3.bin'], 'in name order: 27 MiB');
+  assert.deepEqual(diff.deleted, ['a.bin', 'b.bin'], '45 MiB');
+  assert.deepEqual(diff.special, ['c.bin', 'old.bin'], 'past 50 MiB; over 10 MiB before');
+  assert.match(diff.limit, /more than 50 MiB/);
+  const small = await diffWorkdir(dir, new Map([...snapshot].filter(([rel]) => !/^[abc]\.bin$/.test(rel))), from);
+  assert.deepEqual([small.special, small.limit], [['old.bin'], null]);
+});
+
 test('diffWorkdir: more than 500 changed files', async () => {
   const from = source();
   const { dir, snapshot } = await prepareWorkdir({ base: tmpDir('base-'), from, files: null });

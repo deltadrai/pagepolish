@@ -29,11 +29,6 @@ const now = () => new Date().toISOString();
 const clip = (s, n) => (s.length > n ? `${s.slice(0, n)}…` : s);
 const listed = (rels) => (rels.length > 5 ? `${rels.slice(0, 5).join(', ')}, …` : rels.join(', '));
 
-// The rounds of `review` whose committed changes carry warnings that a
-// visitor has not opened the preview past: `ack` is the round they opened it
-// past (the preview's ?ack=<n>), 0 for none. Rounds only grow, so a page that
-// has such a round keeps it for as long as it is open.
-export const unacknowledged = (review, ack) => review.rounds.filter((r) => r.commit && r.warnings.length && r.n > ack);
 
 // A git author name: no angle brackets or line breaks.
 const authorName = (name) => String(name ?? '').replace(/[<>\r\n]/g, '').trim() || 'pagepolish';
@@ -148,6 +143,36 @@ export class Reviews {
 
   #scopeOf(review, n) {
     return n === 1 ? `live~${review.site}` : review.id;
+  }
+
+  // ---- warnings the visitor has not acknowledged ----
+  // A preview runs the agent's files with the visitor's rights. A round with
+  // warnings holds it, from the moment the warnings are known (before its
+  // files reach the preview), until the visitor acknowledges them. The
+  // acknowledgement is kept here per user (review.acks), never in a URL a
+  // page could write.
+
+  // The rounds with warnings after the one `user` acknowledged.
+  unacknowledged(user, review) {
+    const ack = Object.hasOwn(review.acks ?? {}, user.id) ? review.acks[user.id] : 0;
+    return review.rounds.filter((r) => r.warnings.length && r.n > ack);
+  }
+
+  held(user, review) {
+    return this.unacknowledged(user, review).length > 0;
+  }
+
+  // `round` is the newest round with warnings that the visitor was shown;
+  // an older one, or one asked while a round runs, acknowledges nothing.
+  acknowledge(user, id, round) {
+    const review = this.#visible(user, id);
+    if (review.status !== 'open') throw new ReviewError(409, `This review is ${review.status}`);
+    if (review.running) throw new ReviewError(409, 'The agent is still working on this review');
+    const newest = review.rounds.filter((r) => r.warnings.length).at(-1);
+    if (!newest || round !== newest.n) throw new ReviewError(409, 'These are not the newest warnings of this review; please look again');
+    review.acks = { ...review.acks, [user.id]: newest.n };
+    this.#save(review);
+    return { ...this.view(review), held: false };
   }
 
   // ---- checks ----
@@ -302,7 +327,7 @@ export class Reviews {
         return await abandon('failed', result.error ?? `the agent stopped early (${result.stopReason})`);
       }
 
-      const diff = await diffWorkdir(work, prepared.snapshot);
+      const diff = await diffWorkdir(work, prepared.snapshot, folder);
       if (diff.limit) return await abandon('rejected', `The agent changed too much (${diff.limit}); the round was undone.`);
       const refused = [...diff.dotfiles, ...diff.special];
       if (refused.length) {
@@ -315,9 +340,13 @@ export class Reviews {
 
       const files = [...diff.modified, ...diff.added, ...diff.deleted].sort();
       if (files.length) {
+        // Within diffWorkdir's totals; deleted files only by their size.
         const before = new Map();
-        for (const rel of [...diff.modified, ...diff.deleted]) before.set(rel, await readRegular(path.join(folder, rel)));
-        round.warnings.push(...await this.#warnings(files, before, after));
+        for (const rel of diff.modified) before.set(rel, await readRegular(path.join(folder, rel), CHANGED_FILE_MAX));
+        const deleted = new Map();
+        for (const rel of diff.deleted) deleted.set(rel, (await fs.promises.lstat(path.join(folder, rel))).size);
+        round.warnings.push(...await this.#warnings(textChanges(files, before, after, deleted)));
+        this.#save(review); // the warnings hold the preview before the files reach it
         const unsafe = await applyChanges(folder, [
           ...[...after].map(([rel, data]) => ({ path: rel, data })),
           ...diff.deleted.map((rel) => ({ path: rel, data: null })),
@@ -352,8 +381,7 @@ export class Reviews {
   }
 
   // Advisory on git sites: the floor's hits and the reviewer's refusal.
-  async #warnings(files, before, after) {
-    const changes = textChanges(files, before, after);
+  async #warnings(changes) {
     const warnings = riskyPaths(changes).map((rel) => `adds or changes scripts, frames or event handlers in ${rel}`);
     const verdict = await askReviewer(this.reviewer, changes);
     if (verdict.error) warnings.push('reviewer could not check this round');

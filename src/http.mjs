@@ -11,10 +11,12 @@
 //   /_pagepolish/api/sites/<site>/send          POST: send the open threads
 //   /_pagepolish/api/reviews/<id>[/diff]        a review, its diff
 //   /_pagepolish/api/reviews/<id>/send|publish|discard   POST
+//   /_pagepolish/api/reviews/<id>/ack           POST { round }: open its preview past
+//                                 the warnings up to that round (view is enough)
 //   /_pagepolish/api/folder/send               POST { page }: edit a folder page
 //   /_pagepolish/api/folder/status?page=…      that page's last edit
-//   /_pagepolish/preview/<id>/<path>[?ack=<n>]  an open review's site folder; its
-//                                 pages are held while a round after n has warnings
+//   /_pagepolish/preview/<id>/<path>            an open review's site folder; held
+//                                 while it has warnings the user has not acknowledged
 //   /                             the sites the user may view
 //   /<site>/<path>                the live site, with the bar injected
 //   any other path                the WebDAV folder, if one is configured
@@ -23,7 +25,7 @@ import path from 'node:path';
 import { handleAnnotate } from './annotate-api.mjs';
 import { FolderEditError } from './folder-edit.mjs';
 import { clearLoginCookie } from './oidc.mjs';
-import { ReviewError, unacknowledged } from './reviews.mjs';
+import { ReviewError } from './reviews.mjs';
 import { BASE_HEADERS, isHtml, resolveFile, sendBuffer, sendFile } from './serve.mjs';
 import { bearerMatches, clearSessionCookie, readSession, rolesFor, sessionCookie } from './session.mjs';
 import { WebDavError } from './webdav.mjs';
@@ -270,13 +272,13 @@ export function createHandler(ctx) {
 
   // The reviews the bar shows on a site or preview page: the preview's own
   // review first (whatever its status, so the bar sees it published or
-  // discarded), then the site's other open ones.
+  // discarded), then the site's other open ones; `held` for this user.
   function reviewsFor(user, context) {
     const { reviews } = ctx;
     if (!reviews) return [];
     const own = context.kind === 'preview' ? [reviews.view(reviews.get(context.scope))] : [];
     const open = reviews.openFor(context.site).filter((v) => v.id !== context.scope && canSeeReview(user, v.id));
-    return [...own, ...open];
+    return [...own, ...open].map((v) => ({ ...v, held: reviews.held(user, reviews.get(v.id)) }));
   }
 
   // The last agent edit of a folder page; null for none, or for a file that
@@ -335,6 +337,9 @@ export function createHandler(ctx) {
         if (!review) throw new ReviewError(404, 'Unknown review');
         return reviews.view(review);
       };
+    } else if (kind === 'reviews' && method === 'POST' && action === 'ack') {
+      const round = (await smallJson(req))?.round;
+      run = async () => reviews.acknowledge(user, name, round);
     } else if (kind === 'reviews' && method === 'POST' && ['send', 'publish', 'discard'].includes(action)) {
       run = async () => {
         if (action === 'send') return reviews.sendReview(user, name);
@@ -380,30 +385,26 @@ export function createHandler(ctx) {
     return true;
   }
 
-  // The round up to which ?ack=<n> opens a preview past its warnings; 0 for none.
-  const ackOf = (url) => {
-    const ack = url.searchParams.get('ack') ?? '';
-    return /^[1-9][0-9]{0,5}$/.test(ack) ? Number(ack) : 0;
-  };
-
-  // In place of a preview page whose review has warnings the visitor has not
-  // opened past: the warnings and a link that does, with the bar (spec 9: the
-  // page would run with the visitor's rights). Every way into a preview —
-  // the bar's reload, a link, the return from the login — ends here.
+  // In place of a preview page whose review has warnings the user has not
+  // acknowledged: the warnings, with the bar, whose "Open the preview anyway"
+  // acknowledges them (spec 9: the page would run with the user's rights).
+  // Every way into a preview — the bar's reload, a link, the return from the
+  // login — ends here or, for any other file, at a 409.
   function held(req, res, review, pending, rest) {
     const items = pending.flatMap((r) => r.warnings.map((w) => `<li>Round ${r.n}: ${escapeHtml(w)}</li>`)).join('');
     const live = `/${[review.site, ...rest].map(encodeURIComponent).join('/')}`;
     const body = '<p>The agent\'s changes in this review carry warnings. A preview runs in your browser with your rights, '
-      + 'so it is only opened when you choose to.</p>'
+      + 'so it is only opened when you choose to: read the warnings, then use <strong>Open the preview anyway</strong> in the pagepolish bar.</p>'
       + `<ul class="warnings">${items}</ul>`
-      + `<p><a class="open-anyway" href="?ack=${pending.at(-1).n}">Open the preview anyway</a> · <a href="${escapeHtml(live)}">Live page</a></p>`;
+      + `<p><a href="${escapeHtml(live)}">Live page</a></p>`;
     sendBuffer(req, res, Buffer.from(html('Preview held', body)), { html: true, cache: 'no-store' });
   }
 
   // /_pagepolish/preview/<id>/<path>: an open review's site folder as the
-  // live site would serve it, never cached; its pages held while the review
-  // has warnings not opened past. A closed review sends the browser to the
-  // live page.
+  // live site would serve it, never cached; held while the review has
+  // warnings the user has not acknowledged. Files other than pages are
+  // sandboxed (an SVG opened directly runs no script on this origin). A
+  // closed review sends the browser to the live page.
   async function preview(req, res, url, pathname, user, [, , id, ...rest]) {
     const review = visibleReview(user, id);
     if (!review) return text(res, 404, 'Not found');
@@ -418,10 +419,11 @@ export function createHandler(ctx) {
       const dir = !isDir && resolveFile(root, `${rel}/index.html`);
       return dir ? redirect(res, 301, `${pathname}/${url.search}`) : text(res, 404, 'Not found');
     }
-    const pending = isHtml(file) ? unacknowledged(review, ackOf(url)) : [];
-    if (pending.length) return held(req, res, review, pending, rest);
+    const page = isHtml(file);
+    const pending = ctx.reviews.unacknowledged(user, review);
+    if (pending.length) return page ? held(req, res, review, pending, rest) : text(res, 409, 'Held: this review has warnings to read first.');
     try {
-      await sendFile(req, res, file, { html: isHtml(file), cache: 'no-store' });
+      await sendFile(req, res, file, { html: page, cache: 'no-store', headers: page ? {} : { 'Content-Security-Policy': 'sandbox' } });
     } catch (error) {
       if (error.code === 'ENOENT') return text(res, 404, 'Not found');
       throw error;

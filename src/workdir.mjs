@@ -118,17 +118,21 @@ const unreadable = (err) => ['EACCES', 'EPERM', 'ELOOP', 'EFBIG'].includes(err.c
 // What changed in `dir` against `snapshot`. Dotfiles and dot-directories go
 // into `dotfiles` (not looked into), anything neither a regular file nor a
 // directory (symlink, fifo, socket, device), unreadable or over
-// CHANGED_FILE_MAX into `special`. Once the modified and added files come to
-// more than CHANGED_COUNT_MAX or CHANGED_TOTAL_MAX bytes, every further
-// changed file is special too and `limit` says which total was passed (else
-// null). Files are taken in name order, an added file's size is checked
-// before it is read.
-export async function diffWorkdir(dir, snapshot) {
+// CHANGED_FILE_MAX into `special`. Once the changed files come to more than
+// CHANGED_COUNT_MAX or CHANGED_TOTAL_MAX bytes, every further changed file is
+// special too and `limit` says which total was passed (else null). The bytes
+// are those of added and modified files and, given `from` (the folder the
+// workdir was copied from), what modified files were and the deleted files,
+// by their size only: a modified file that was over CHANGED_FILE_MAX is
+// special. Files are taken in name order, deleted ones last; an added file's
+// size is checked before it is read.
+export async function diffWorkdir(dir, snapshot, from = null) {
   const result = { modified: [], added: [], deleted: [], dotfiles: [], special: [], limit: null };
   const seen = new Set();
   let count = 0;
   let total = 0;
   // Whether one more changed file of `size` bytes stays within the totals.
+  const sizeIn = async (rel) => (from ? (await fs.lstat(path.join(from, rel))).size : 0);
   const fits = (size) => {
     if (!result.limit && count + 1 > CHANGED_COUNT_MAX) result.limit = `more than ${CHANGED_COUNT_MAX} changed files`;
     if (!result.limit && total + size > CHANGED_TOTAL_MAX) result.limit = `more than ${CHANGED_TOTAL_MAX / 1024 / 1024} MiB of changed files`;
@@ -171,13 +175,19 @@ export async function diffWorkdir(dir, snapshot) {
           continue;
         }
         seen.add(child);
-        if (added) result.added.push(child);
-        else if (snapshot.get(child) !== sha1(data)) (fits(data.length) ? result.modified : result.special).push(child);
+        if (added) {
+          result.added.push(child);
+        } else if (snapshot.get(child) !== sha1(data)) {
+          const was = await sizeIn(child);
+          (was <= CHANGED_FILE_MAX && fits(data.length + was) ? result.modified : result.special).push(child);
+        }
       }
     }
   }
   await walk('');
-  for (const rel of snapshot.keys()) if (!seen.has(rel)) result.deleted.push(rel);
+  for (const rel of [...snapshot.keys()].filter((r) => !seen.has(r)).sort()) {
+    (fits(await sizeIn(rel)) ? result.deleted : result.special).push(rel);
+  }
   for (const key of ['modified', 'added', 'deleted', 'dotfiles', 'special']) result[key].sort();
   return result;
 }

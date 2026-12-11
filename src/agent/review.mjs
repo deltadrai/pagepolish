@@ -54,8 +54,9 @@ const text = (v) => (v === null || v === undefined ? '' : Buffer.isBuffer(v) ? v
 const show = (prefix) => (line) => `${prefix}${line.endsWith('\r') ? line.slice(0, -1) : line}`;
 
 // One file's changed region: the common prefix and suffix lines stripped,
-// up to CONTEXT lines of them kept on each side.
-function fileDiff({ path, before, after }) {
+// up to CONTEXT lines of them kept on each side. A deleted file is its size.
+function fileDiff({ path, before, after, deleted }) {
+  if (deleted !== undefined) return `File ${JSON.stringify(String(path))} (deleted, ${deleted} bytes)`;
   const b = text(before).split('\n');
   const a = text(after).split('\n');
   const max = Math.min(a.length, b.length);
@@ -166,12 +167,12 @@ export function makeChangeReviewer({ agent, settings }) {
 const asText = (buf) => (buf.includes(0) ? `[binary file, ${buf.length} bytes]` : buf.toString('utf8'));
 
 // The changes of `files` as text ({ path, before, after }, null where the
-// file did not exist before or does not after), from Maps of Buffers.
-export const textChanges = (files, before, after) => files.map((rel) => ({
-  path: rel,
-  before: before.has(rel) ? asText(before.get(rel)) : null,
-  after: after.has(rel) ? asText(after.get(rel)) : null,
-}));
+// file did not exist before or does not after), from Maps of Buffers. A file
+// in `deleted` (path -> size) is { path, before: null, after: null, deleted:
+// size }: its content is not read for the reviewer.
+export const textChanges = (files, before, after, deleted = new Map()) => files.map((rel) => (deleted.has(rel)
+  ? { path: rel, before: null, after: null, deleted: deleted.get(rel) }
+  : { path: rel, before: before.has(rel) ? asText(before.get(rel)) : null, after: after.has(rel) ? asText(after.get(rel)) : null }));
 
 // The paths of the changes the fixed floor (isRisky) flags.
 export const riskyPaths = (changes) => changes

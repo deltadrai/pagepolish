@@ -214,7 +214,7 @@ export class FolderEdits {
         return finish('failed', 'The agent did not finish; nothing was changed.');
       }
 
-      const diff = await diffWorkdir(work, prepared.snapshot);
+      const diff = await diffWorkdir(work, prepared.snapshot, staging);
       if (diff.limit) return finish('refused', `The agent changed too much (${diff.limit}); nothing was changed.`);
       const others = [...diff.added, ...diff.deleted, ...diff.dotfiles, ...diff.special];
       if (others.length) {

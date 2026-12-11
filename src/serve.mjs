@@ -81,11 +81,12 @@ export function sendBuffer(req, res, body, { html, type, cache = 'no-cache' }) {
 
 // ENOENT (the file vanished since resolveFile, e.g. during a sync) is thrown
 // for the caller to turn into a 404.
-export async function sendFile(req, res, abs, { html, cache = 'no-cache' }) {
+// `headers` go out with a file that is not HTML.
+export async function sendFile(req, res, abs, { html, cache = 'no-cache', headers = {} }) {
   if (html) return sendBuffer(req, res, await fsp.readFile(abs), { html, cache });
   const { size } = await fsp.stat(abs);
   const type = TYPES[path.extname(abs).toLowerCase()] ?? 'application/octet-stream';
-  res.writeHead(200, { ...BASE_HEADERS, 'Content-Type': type, 'Content-Length': size, 'Cache-Control': cache });
+  res.writeHead(200, { ...BASE_HEADERS, 'Content-Type': type, 'Content-Length': size, 'Cache-Control': cache, ...headers });
   if (req.method === 'HEAD') {
     res.end();
     return;

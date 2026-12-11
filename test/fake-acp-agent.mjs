@@ -19,6 +19,7 @@
 //   { write: [path, content] }      send fs/write_text_file; logs the outcome
 //                                   (pagepolish answers both with -32601)
 //   { local: [path, content] }      write with fs directly: how this agent edits
+//   { remove: path }                delete a file with fs directly
 //   { say: text }                   agent_message_chunk
 //   { sleep: ms }                   a session/cancel ends it; the prompt then
 //                                   returns stopReason cancelled
@@ -100,6 +101,9 @@ async function runStep(sessionId, step) {
     } catch (err) {
       log({ event: 'local', path: p, ok: false, error: err.code });
     }
+  } else if (step.remove) {
+    fs.rmSync(step.remove, { force: true });
+    log({ event: 'remove', path: step.remove });
   } else if (step.probe !== undefined) {
     let result;
     const colon = step.probe.indexOf(':');

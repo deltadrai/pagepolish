@@ -4,7 +4,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { makeAgentRunner } from '../../src/agent/run.mjs';
-import { buildReviewPrompt, diffForReview, makeChangeReviewer, parseVerdict, REVIEW_INSTRUCTIONS } from '../../src/agent/review.mjs';
+import { buildReviewPrompt, diffForReview, makeChangeReviewer, parseVerdict, REVIEW_INSTRUCTIONS, textChanges } from '../../src/agent/review.mjs';
 import { tmpDir } from '../helpers.mjs';
 
 const FAKE = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'fake-acp-agent.mjs');
@@ -37,6 +37,19 @@ test('diffForReview: several files, a new file, context at the edges', () => {
   assert.match(diff, /new\.html.*new file/);
   assert.match(diff, /\+ x\n\+ y/);
   assert.match(diff, /  p\{\}\n  q\{\}\n\+ r\{\}/);
+});
+
+// A deleted file's content is never read for the reviewer: its size stands in.
+test('textChanges and diffForReview: a deleted file is its size', () => {
+  const changes = textChanges(['a.html', 'media/gone.mp4'], new Map([['a.html', Buffer.from('<p>a</p>')]]),
+    new Map([['a.html', Buffer.from('<p>b</p>')]]), new Map([['media/gone.mp4', 12345]]));
+  assert.deepEqual(changes, [
+    { path: 'a.html', before: '<p>a</p>', after: '<p>b</p>' },
+    { path: 'media/gone.mp4', before: null, after: null, deleted: 12345 },
+  ]);
+  const diff = diffForReview(changes);
+  assert.match(diff, /^File "media\/gone\.mp4" \(deleted, 12345 bytes\)$/m);
+  assert.equal(diff.split('\n').at(-1), 'File "media/gone.mp4" (deleted, 12345 bytes)', 'and nothing more of it');
 });
 
 test('diffForReview stays linear on large files', () => {

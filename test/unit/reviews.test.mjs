@@ -216,6 +216,20 @@ test('a round past the change limits is rejected and says why', async (t) => {
   assert.equal(app.comments.openThreads('live~sample').length, 2);
 });
 
+test('a round that deletes more than 50 MiB is rejected before anything is read for the reviewer', async (t) => {
+  const reviewed = [];
+  const reviewer = { review: async ({ changes }) => { reviewed.push(changes); return { verdict: 'allow', reason: '', error: null }; } };
+  const media = Object.fromEntries(['m1', 'm2', 'm3', 'm4', 'm5', 'm6'].map((m) => [`site/${m}.bin`, Buffer.alloc(9 * 1024 * 1024, 1)]));
+  const { app, reviews, site } = await setup(t, { reviewer, steps: [...Object.keys(media).map((rel) => ({ remove: rel.slice('site/'.length) })), say('## t1\nx\n## t2\ny')] });
+  pushToRemote(app.bare, media);
+  const { id } = await reviews.sendSite(anna, 'sample');
+  const [round] = (await roundDone(reviews, id)).rounds;
+  assert.equal(round.status, 'rejected');
+  assert.match(round.error, /more than 50 MiB/);
+  assert.deepEqual(reviewed, []);
+  assert.ok(fs.existsSync(path.join(worktree(site, id), 'site', 'm6.bin')));
+});
+
 test('discard reopens threads and deletes the branch', async (t) => {
   const { app, reviews, site } = await setup(t, { steps: [{ local: [SHEET, EDITED] }, say('## t1\nx\n## t2\ny')] });
   const { id } = await reviews.sendSite(anna, 'sample');
@@ -394,11 +408,12 @@ async function signIn(app, sub, groups) {
   return { b, token };
 }
 
-function call(app, who, method, url, { origin = app.env.origin, token = who.token } = {}) {
+function call(app, who, method, url, { origin = app.env.origin, token = who.token, body } = {}) {
   const headers = { cookie: who.b.cookie() };
   if (method !== 'GET') headers.Origin = origin;
   if (token) headers.Authorization = `Bearer ${token}`;
-  return fetch(new URL(url, app.base), { method, headers, redirect: 'manual' });
+  if (body !== undefined) headers['Content-Type'] = 'application/json';
+  return fetch(new URL(url, app.base), { method, headers, redirect: 'manual', body: body === undefined ? undefined : JSON.stringify(body) });
 }
 
 test('HTTP: send, review, diff, preview, api/me, Annotate scope, publish', async (t) => {
@@ -468,65 +483,123 @@ test('HTTP: send, review, diff, preview, api/me, Annotate scope, publish', async
   assert.equal((await call(app, lead, 'POST', `/_pagepolish/api/reviews/${id}/discard`)).status, 409);
 });
 
-// A preview runs the agent's page with the visitor's rights: while a
-// committed round carries warnings the visitor has not opened the preview
-// past (?ack=<round>), its pages are a held view with the warnings and a link.
+// A preview runs the agent's page with the visitor's rights: while a round
+// carries warnings the visitor has not acknowledged (POST reviews/<id>/ack,
+// kept on the server per user), its pages are a held view and its other
+// files are not served at all. Nothing in a URL acknowledges.
 test('HTTP: a preview with unacknowledged warnings is held', async (t) => {
   const risky = ORIGINAL.replace('</main>', '<script>alert(1)</script></main>');
   let answer = { verdict: 'refuse', reason: 'adds <b>a script</b>', error: null };
   const reviewer = { review: async () => answer };
-  const { app, reviews, fake } = await setup(t, { reviewer, steps: [{ local: [SHEET, risky] }, say('## t1\nx\n## t2\ny')] });
+  const { app, reviews, fake } = await setup(t, { reviewer, steps: [{ local: [SHEET, risky] }, { local: ['evil.svg', '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(2)</script></svg>'] }, say('## t1\nx\n## t2\ny')] });
   const lead = await signIn(app, 'anna', ['pages', 'leads']);
   const viewer = await signIn(app, 'ben', ['pages']);
   const { id } = await reviews.sendSite(anna, 'sample');
-  assert.equal((await roundDone(reviews, id)).rounds[0].warnings.length, 2);
-  const page = (who, query = '', rel = SHEET_URL) => call(app, who, 'GET', `/_pagepolish/preview/${id}${rel}${query}`);
+  assert.equal((await roundDone(reviews, id)).rounds[0].warnings.length, 3, 'the floor for both files, the reviewer');
+  const page = (who, rel = SHEET_URL) => call(app, who, 'GET', `/_pagepolish/preview/${id}${rel}`);
+  const ack = (who, body, opts) => call(app, who, 'POST', `/_pagepolish/api/reviews/${id}/ack`, { body, ...opts });
+  const meOf = async (who, rel = SHEET_URL) => (await (await call(app, who, 'GET', `/_pagepolish/api/me?path=${encodeURIComponent(`/_pagepolish/preview/${id}${rel}`)}`)).json()).reviews[0];
 
-  async function held(res, ack) {
+  async function held(res) {
     assert.equal(res.status, 200);
     assert.equal(res.headers.get('cache-control'), 'no-store');
     const html = await res.text();
-    assert.doesNotMatch(html, /alert\(1\)/, 'none of the agent\'s page');
-    assert.match(html, new RegExp(`<a class="open-anyway" href="\\?ack=${ack}">Open the preview anyway</a>`));
-    assert.match(html, /<script src="\/_pagepolish\/bar\.js" defer><\/script>/, 'with the bar');
+    assert.doesNotMatch(html, /alert\(1\)/, "none of the agent's page");
+    assert.match(html, /Open the preview anyway/);
+    assert.match(html, /<script src="\/_pagepolish\/bar\.js" defer><\/script>/, 'with the bar, which acknowledges');
     return html;
+  }
+  async function blocked(res) {
+    assert.equal(res.status, 409);
+    assert.doesNotMatch(await res.text(), /alert|svg/);
   }
   const content = async (res) => {
     assert.equal(res.status, 200);
     return res.text();
   };
 
-  const first = await held(await page(lead), 1);
+  const first = await held(await page(lead));
   assert.match(first, /<li>Round 1: adds or changes scripts, frames or event handlers in /);
   assert.match(first, /<li>Round 1: reviewer: adds &#60;b&#62;a script&#60;\/b&#62;<\/li>/, 'the warnings, escaped');
-  await held(await page(viewer), 1);
-  await held(await page(lead, '', '/'), 1);
-  for (const bad of ['?ack=0', '?ack=x', '?ack=', '?ack=1e9x']) await held(await page(lead, bad), 1);
-  assert.match(await content(await page(lead, '?ack=1')), /alert\(1\)/, 'opened past round 1');
-  assert.match(await content(await page(viewer, '?ack=1')), /alert\(1\)/);
-  assert.equal((await page(lead, '', '/img/logo.svg')).status, 200, 'files other than pages are not held');
+  await held(await page(lead, '/'));
+  // A page the agent wrote cannot stage its own acknowledgement in a URL.
+  for (const query of ['?ack=1', '?ack=999999', '?acknowledged=1&ack=1', '?held=0']) await held(await page(lead, `${SHEET_URL}${query}`));
+  await blocked(await page(lead, '/evil.svg'));
+  await blocked(await page(lead, '/img/logo.svg'));
+  assert.equal((await meOf(lead)).held, true);
 
-  // Round 2 has no warnings of its own; round 1's still hold every page not opened past it.
+  // The acknowledgement: the session's bearer and Origin, the round the visitor saw, and no round running.
+  assert.equal((await ack(lead, { round: 1 }, { token: null })).status, 401);
+  assert.equal((await ack(lead, { round: 1 }, { origin: 'http://evil.example' })).status, 403);
+  assert.equal((await ack(lead, { round: 2 })).status, 409, 'not a round that has no warnings');
+  assert.equal((await ack(lead, {})).status, 409);
+  const acked = await ack(lead, { round: 1 });
+  assert.equal(acked.status, 200);
+  assert.equal((await acked.json()).held, false);
+  assert.equal((await meOf(lead)).held, false);
+  assert.match(await content(await page(lead)), /alert\(1\)/, 'acknowledged: the page');
+  const svg = await page(lead, '/evil.svg');
+  assert.equal(svg.status, 200);
+  assert.equal(svg.headers.get('content-security-policy'), 'sandbox', 'a file opened directly runs no script on this origin');
+  await svg.arrayBuffer();
+  assert.equal((await page(lead)).headers.get('content-security-policy'), null, 'pages keep their scripts and the bar');
+
+  // Another user's acknowledgement is not mine; view is enough to acknowledge.
+  await held(await page(viewer));
+  await blocked(await page(viewer, '/img/logo.svg'));
+  assert.equal((await meOf(viewer)).held, true);
+  assert.equal((await ack(viewer, { round: 1 })).status, 200);
+  assert.match(await content(await page(viewer)), /alert\(1\)/);
+
+  // Round 2 has no warnings of its own: what was acknowledged stays so.
   answer = { verdict: 'allow', reason: '', error: null };
   thread(app, id, 'p1', 'Bitte auch Drittens korrigieren.');
   const second = risky.replace('Drittens', 'Zweitens');
   fake.setScript([{ local: [SHEET, second] }, say('## p1\nok')]);
   reviews.sendReview(anna, id);
-  const two = await roundDone(reviews, id);
-  assert.equal(two.rounds[1].status, 'ready', two.rounds[1].error);
-  assert.deepEqual(two.rounds[1].warnings, []);
-  await held(await page(lead), 1);
-  assert.match(await content(await page(lead, '?ack=1')), /Zweitens/);
+  assert.deepEqual((await roundDone(reviews, id)).rounds[1].warnings, []);
+  assert.match(await content(await page(lead)), /Zweitens/);
 
-  // Round 3 has warnings again: opened past round 1 is not past round 3.
+  // Round 3 has warnings again: held for everyone, listing only round 3.
   answer = { verdict: 'refuse', reason: 'adds a form', error: null };
   thread(app, id, 'p2', 'Noch ein Formular.');
   fake.setScript([{ local: [SHEET, second.replace('</main>', '<form action="https://x.example/"></form></main>')] }, say('## p2\nok')]);
   reviews.sendReview(anna, id);
   assert.deepEqual((await roundDone(reviews, id)).rounds[2].warnings, ['reviewer: adds a form']);
-  const both = await held(await page(lead, '?ack=1'), 3);
-  assert.doesNotMatch(both, /<li>Round 1/, 'only the warnings not opened past');
-  assert.match(both, /<li>Round 3: reviewer: adds a form<\/li>/);
-  assert.match(await held(await page(lead), 3), /<li>Round 1: reviewer: adds &#60;b&#62;/);
-  assert.match(await content(await page(lead, '?ack=3')), /x\.example/);
+  const third = await held(await page(lead));
+  assert.doesNotMatch(third, /<li>Round 1/, 'only the warnings not acknowledged');
+  assert.match(third, /<li>Round 3: reviewer: adds a form<\/li>/);
+  await held(await page(viewer));
+  assert.equal((await ack(lead, { round: 1 })).status, 409, 'an old round does not acknowledge a newer one');
+  assert.equal((await ack(lead, { round: 3 })).status, 200);
+  assert.match(await content(await page(lead)), /x\.example/);
+  await held(await page(viewer));
+});
+
+// The round's files are in the preview before its commit exists: the
+// warnings hold the preview from the moment they are known.
+test('HTTP: a warned round is held while it is being committed', async (t) => {
+  const risky = ORIGINAL.replace('</main>', '<script>alert(1)</script></main>');
+  const reviewer = { review: async () => ({ verdict: 'refuse', reason: 'adds a script', error: null }) };
+  const { app, reviews, site } = await setup(t, { reviewer, steps: [{ local: [SHEET, risky] }, say('## t1\nx\n## t2\ny')] });
+  const lead = await signIn(app, 'anna', ['pages', 'leads']);
+  // git runs the shared hooks of the clone for its worktrees too: this one waits for the test.
+  const gate = tmpDir('gate-');
+  const hook = path.join(site.repoDir, '.git', 'hooks', 'pre-commit');
+  fs.writeFileSync(hook, `#!/bin/sh\ntouch '${gate}/reached'\nwhile [ ! -f '${gate}/go' ]; do sleep 0.05; done\n`, { mode: 0o755 });
+  const { id } = await reviews.sendSite(anna, 'sample');
+  for (let i = 0; i < 400 && !fs.existsSync(path.join(gate, 'reached')); i++) await new Promise((r) => setTimeout(r, 25));
+  assert.ok(fs.existsSync(path.join(gate, 'reached')), 'the round reached its commit');
+  try {
+    assert.equal(fs.readFileSync(path.join(worktree(site, id), 'site', SHEET), 'utf8'), risky, 'the files are in the preview');
+    assert.equal(reviews.get(id).rounds[0].commit, null, 'the commit is not');
+    const res = await call(app, lead, 'GET', `/_pagepolish/preview/${id}${SHEET_URL}`);
+    assert.equal(res.status, 200);
+    const html = await res.text();
+    assert.doesNotMatch(html, /alert\(1\)/);
+    assert.match(html, /Preview held/);
+  } finally {
+    fs.writeFileSync(path.join(gate, 'go'), '');
+  }
+  assert.match((await roundDone(reviews, id)).rounds[0].commit, /^[0-9a-f]{40}$/);
 });

@@ -387,12 +387,16 @@ Read this before you give it to others.
   agent. Give it to the people you would let edit the sites.
 - **Agent-written previews run in your browser with your rights.** The agent
   writes the preview, and anyone who can comment can ask it for something.
-  Read a round's warnings before you open its preview. While any round of a
-  review carries warnings, the server answers its preview pages with the
-  warnings and an **Open the preview anyway** link instead (the link adds
-  `?ack=<round>`; a later round with warnings holds the page again), and the
-  bar never loads such a page by itself. On the live page the bar marks
-  reviews with warnings.
+  Read a round's warnings before you open its preview. From the moment a
+  round's warnings are known, the server holds the review's preview for
+  each user until that user presses **Open the preview anyway** in the bar.
+  That acknowledgement is stored on the server; no link or URL can stand in
+  for it. A held preview's pages show only the warnings, and its other files
+  are refused (409). A later round with warnings holds the preview again, and
+  the bar never loads a held preview by itself. Files of a preview other than
+  pages are sent with `Content-Security-Policy: sandbox`, so an SVG opened
+  directly cannot run script. On the live page the bar marks reviews with
+  warnings.
 - **Folder pages go live at once.** Nobody sees a folder edit before it is
   published, so it is written only if two checks agree. First, a small fixed
   check, best effort and not a boundary (it parses no HTML), refuses added
@@ -431,8 +435,10 @@ Read this before you give it to others.
   asking pagepolish for permission. File access inside `run_typescript` does
   ask. The fences above still hold.
 - **Size of a change.** The server reads what the agent changed into memory:
-  a round or folder edit that writes a file over 10 MiB, or more than 500
-  files or 50 MiB in all, is undone and says so.
+  a round or folder edit that writes a file over 10 MiB, or changes more
+  than 500 files or 50 MiB in all, is undone and says so. That total counts
+  the old and new size of changed files and the size of deleted ones. The
+  reviewer sees only the size of a deleted file.
 - **Rounds run one at a time** per installation. Cost and turn limits are the
   agent's own configuration; the per-round time limit is yours
   (`[agent] time_limit`).

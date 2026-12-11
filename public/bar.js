@@ -11,10 +11,11 @@
  *   agent" (the next round), "Publish" and "Discard"; on a folder page
  *   "Send to agent" and the page's last agent edit with its backup.
  * The agent writes the preview, and a page runs in the browser with the
- * editor's rights: a preview is opened past a round's warnings only through
- * an explicit link (?ack=<round>). The server holds such pages too; the bar
- * never loads one by itself, and once a round with warnings this page was
- * not opened past has ended, the page stays held for as long as it is open.
+ * visitor's rights: while a round has warnings this user has not
+ * acknowledged, the server holds the preview (api/me says `held`). The bar
+ * then shows the warnings and "Open the preview anyway", which acknowledges
+ * them on the server (to anyone who may view); it never loads a held
+ * preview by itself.
  * Server and comment text only ever goes in as textContent.
  * One file, no build step, no dependencies. */
 (function () {
@@ -67,8 +68,6 @@
 
   var me = null, timer = 0, leaving = false, annotating = false, acting = false, problem = '', notice = '';
   var seenBusy = false; // this page has seen the agent at work on it
-  // The round this page was opened past the warnings of (?ack=<n>), as the server reads it.
-  var ACK = (function (ack) { return /^[1-9][0-9]{0,5}$/.test(ack) ? Number(ack) : 0; })(new URLSearchParams(location.search).get('ack') || '');
   var diffOpen = false, diffText = null;
   try {
     notice = sessionStorage.getItem(NOTICE_KEY) || '';
@@ -132,11 +131,9 @@
   function review() { return me && me.context && me.context.kind === 'preview' && me.reviews && me.reviews[0]; }
   function job() { return me && me.folderEdit; }
   function lastRound(r) { return r.rounds[r.rounds.length - 1]; }
-  // The rounds whose committed changes carry warnings that a page opened past
-  // round `ack` has not been opened past: while there is one, the preview is held.
-  function unacknowledged(r, ack) {
-    return r.rounds.filter(function (x) { return x.commit && x.warnings.length && x.n > ack; });
-  }
+  function warned(r) { return r.rounds.filter(function (x) { return x.warnings.length; }); }
+  // A held preview shows the warnings to anyone who may view it, not only editors.
+  function heldHere() { return !!(review() && review().held); }
 
   function busy() {
     if (!editing()) return false;
@@ -162,8 +159,8 @@
   // Follows what happened while the bar watched: a published or discarded
   // review sends the browser to the live page; once the agent is done with
   // this page, the page is loaded again to show its new content, unless any
-  // round has warnings this page was not opened past (the bar then shows
-  // them and a link). True when the page is being left.
+  // review is held for this user (the bar then shows the warnings and the
+  // button that acknowledges them). True when the page is being left.
   function follow() {
     if (leaving || !editing()) return leaving;
     var r = review(), j = job();
@@ -179,7 +176,7 @@
     if (seenBusy && !now) {
       seenBusy = false;
       var changed = r ? lastRound(r) && lastRound(r).files.length : j && j.status === 'done' && j.files.length;
-      if (changed && !(r && unacknowledged(r, ACK).length)) {
+      if (changed && !(r && r.held)) {
         leaving = true;
         location.reload();
         return true;
@@ -227,6 +224,13 @@
   function publish() { post('reviews/' + review().id + '/publish').then(after, ignore); }
   function discard() {
     post('reviews/' + review().id + '/discard').then(function () { leave(me.context.live, t.discarded); }, ignore);
+  }
+  function acknowledge() {
+    var r = review(), all = warned(r);
+    post('reviews/' + r.id + '/ack', { round: all[all.length - 1].n }).then(function () {
+      leaving = true;
+      location.reload();
+    }, ignore);
   }
   function sendFolder() { post('folder/send', { page: me.context.page }).then(after, ignore); }
 
@@ -296,7 +300,7 @@
   function sitePart(parts) {
     parts.push(countRow(sendSite));
     var items = (me.reviews || []).map(function (r) {
-      var marker = unacknowledged(r, 0).length ? [el('span', 'warning', t.withWarnings)] : [];
+      var marker = warned(r).length ? [el('span', 'warning', t.withWarnings)] : [];
       return el('li', '', t.reviewBy(r.requester) + (t.phase[r.phase] || r.phase), marker.concat([link(previewUrl(r), t.preview)]));
     });
     if (items.length) parts.push(el('ul', 'reviews', null, items));
@@ -312,17 +316,8 @@
     if (r.error) parts.push(el('div', 'error', r.error));
     if (round && round.error && !running) parts.push(el('div', 'error', round.error));
     if (r.notice) parts.push(el('div', 'warning', r.notice));
-    // Held: every warning this page was not opened past, and the link past them.
-    var pending = running ? [] : unacknowledged(r, ACK);
-    var warnings = pending.length ? pending.reduce(function (all, x) {
-      return all.concat(x.warnings.map(function (w) { return t.round(x.n) + w; }));
-    }, []) : round && !running ? round.warnings : [];
-    if (warnings.length) parts.push(el('ul', 'warnings', null, warnings.map(function (w) { return el('li', 'warning', w); })));
-    if (pending.length) {
-      var anyway = link(previewUrl(r) + '?ack=' + pending[pending.length - 1].n, t.openAnyway);
-      anyway.className = 'open-anyway';
-      parts.push(el('div', 'row', null, [anyway]));
-    }
+    if (r.held && !running) heldPart(parts, r);
+    else if (round && !running && round.warnings.length) parts.push(warningList(round.warnings));
     var committed = r.rounds.some(function (x) { return x.commit; });
     if (committed) {
       var details = el('details', 'diff', null, [el('summary', '', t.changes), el('pre', '', diffText)]);
@@ -338,6 +333,19 @@
     ]));
   }
 
+  function warningList(warnings) {
+    return el('ul', 'warnings', null, warnings.map(function (w) { return el('li', 'warning', w); }));
+  }
+  // The review's warnings by round, and the button that acknowledges them.
+  function heldPart(parts, r) {
+    parts.push(warningList(warned(r).reduce(function (all, x) {
+      return all.concat(x.warnings.map(function (w) { return t.round(x.n) + w; }));
+    }, [])));
+    var anyway = button('ack', t.openAnyway, acknowledge, !BUSY[r.phase]);
+    anyway.className = 'open-anyway';
+    parts.push(el('div', 'row', null, [anyway]));
+  }
+
   function folderPart(parts) {
     parts.push(countRow(sendFolder));
     var j = job();
@@ -350,7 +358,7 @@
   }
 
   function render() {
-    var show = editing();
+    var show = editing() || heldHere();
     bar.hidden = !show;
     bar.className = 'bar' + (annotating ? ' beside' : '');
     if (!show) {
@@ -360,7 +368,8 @@
     var parts = [];
     if (notice) parts.push(el('div', 'notice', notice));
     var kind = me.context.kind;
-    if (kind === 'site') sitePart(parts);
+    if (!editing()) heldPart(parts, review());
+    else if (kind === 'site') sitePart(parts);
     else if (kind === 'preview') previewPart(parts);
     else if (kind === 'folder') folderPart(parts);
     if (problem) parts.push(el('div', 'problem error', problem));
