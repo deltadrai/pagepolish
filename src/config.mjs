@@ -64,20 +64,34 @@ function secret(env, name) {
 // Each space-separated entry is only the lookup format of git's credential
 // store (https://user:token@host); git sends it as a Basic auth header. It is
 // never a request URL, so it must be https (http only for loopback, which the
-// tests use) with a user, a token and no path, query or fragment. Errors name
-// the entry's position and host, never the token.
+// tests use) with a user, a token and no path, query or fragment. A token with
+// a reserved character (/ ? # @) must be percent-encoded. Errors name the
+// entry's position and, where it can be read, the host; never the token.
 const LOOPBACK = new Set(['127.0.0.1', '[::1]', 'localhost']);
+
+// The host as written: the raw text after the last @ up to the first / ? #.
+// Never the parsed host or userinfo: for a malformed entry the parser puts
+// token text there. No @, no label.
+function hostLabel(entry) {
+  const at = entry.lastIndexOf('@');
+  return at < 0 ? '' : entry.slice(at + 1).split(/[/?#]/)[0];
+}
 
 function checkCredentials(value) {
   value.split(/\s+/).filter(Boolean).forEach((entry, i) => {
-    const where = `PAGEPOLISH_GIT_CREDENTIALS entry ${i + 1}`;
+    const host = hostLabel(entry);
+    const at = `PAGEPOLISH_GIT_CREDENTIALS entry ${i + 1}${host ? ` (${host})` : ''}`;
     let url;
     try {
       url = new URL(entry);
     } catch {
-      throw new ConfigError(`${where} is not a URL of the form https://user:token@host`);
+      throw new ConfigError(`${at} is not a URL of the form https://user:token@host`);
     }
-    const at = `${where} (${url.host || 'no host'})`;
+    // git's store may split at the first @, so the file must not hold a second one.
+    const authority = entry.slice(entry.indexOf('//') + 2).split(/[/?#]/)[0];
+    if (authority.split('@').length > 2) {
+      throw new ConfigError(`${at}: a second @ in the user or token; percent-encode it as %40`);
+    }
     if (url.protocol !== 'https:' && !(url.protocol === 'http:' && LOOPBACK.has(url.hostname))) {
       throw new ConfigError(`${at}: only https is allowed (http only for localhost)`);
     }
@@ -85,7 +99,7 @@ function checkCredentials(value) {
       throw new ConfigError(`${at} needs a user and a token: https://user:token@host`);
     }
     if (url.pathname !== '/' || /[?#]/.test(entry)) {
-      throw new ConfigError(`${at} must be only https://user:token@host, without a path, query or fragment`);
+      throw new ConfigError(`${at} must be only https://user:token@host, without a path, query or fragment (percent-encode / ? # @ in the token)`);
     }
   });
   return value;

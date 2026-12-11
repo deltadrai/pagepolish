@@ -118,8 +118,10 @@ credential store: the server writes it to a `0600` file, and git sends the
 token as an HTTP Basic `Authorization` header. It is never used as a request
 URL and never appears on a command line. Entries must be `https` (plain `http`
 only for `localhost`, `127.0.0.1` and `::1`), with a user, a token, a host and
-nothing else: no path, query or fragment. The server refuses to start
-otherwise, naming the entry's position and host, never the token.
+nothing else: no path, query or fragment. A token with a reserved
+character (`/`, `?`, `#`, `@` and the like) must be percent-encoded, for
+example `@` as `%40`. The server refuses to start otherwise, naming the
+entry's position, and host where it can be read, never the token.
 `PAGEPOLISH_WEBDAV_PASSWORD` is only for folder pages. Keep the file private
 (`chmod 600`).
 

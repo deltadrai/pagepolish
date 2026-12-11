@@ -285,13 +285,19 @@ test('credential entries: http is only for loopback hosts', () => {
   for (const host of ['127.0.0.1:8080', '[::1]:8080', 'localhost']) {
     assert.equal(withCreds(`http://u:t@${host}`).gitCredentials, `http://u:t@${host}`);
   }
+  // Lookalike hosts are not loopback.
+  for (const entry of ['http://u:t@127.0.0.1.evil.com', 'http://u:t@localhost.evil.com', 'http://u:t@127.0.0.1@evil.com']) {
+    throwsConfig(() => withCreds(entry), 'PAGEPOLISH_GIT_CREDENTIALS', 'entry 1');
+  }
   throwsConfig(() => withCreds(`http://u:${TOKEN}@example.com`), 'PAGEPOLISH_GIT_CREDENTIALS', 'entry 1', 'example.com', 'https');
 });
 
 test('credential entries: a user and a password are both required', () => {
-  for (const entry of [`https://${TOKEN}@git.example.com`, 'https://u:@git.example.com', 'https://:t@git.example.com', 'https://git.example.com']) {
+  for (const entry of [`https://${TOKEN}@git.example.com`, 'https://u:@git.example.com', 'https://:t@git.example.com']) {
     throwsConfig(() => withCreds(entry), 'PAGEPOLISH_GIT_CREDENTIALS', 'entry 1', 'git.example.com');
   }
+  // Without an @ there is nothing to tell a host from a token: only the position is named.
+  throwsConfig(() => withCreds('https://git.example.com'), 'PAGEPOLISH_GIT_CREDENTIALS', 'entry 1');
 });
 
 test('credential entries: no path, query or fragment; a bad entry is named by position and host', () => {
@@ -307,6 +313,28 @@ test('credential entries: an error never contains the token', () => {
     `ftp://u:${TOKEN}@git.example.com`, `https://u:${TOKEN}@`, `u:${TOKEN}@git.example.com`, `https://${TOKEN}@git.example.com`]) {
     assert.throws(() => withCreds(entry), (e) => e instanceof ConfigError && !e.message.includes(TOKEN), entry.replace(TOKEN, '***'));
   }
+});
+
+// The parser puts token text into host or user for malformed entries; the label comes from the raw text after the last @.
+test('credential entries: malformed entries never leak token text into the label', () => {
+  const shapes = [
+    ['https://u:1234/abc@git.example.com', ['1234', 'abc']],
+    ['https://zq7?x@git.example.com', ['zq7']],
+    ['https://u:zq7#x@git.example.com', ['zq7']],
+    ['https://u:zq7/x@git.example.com/y', ['zq7']],
+    ['https://u:zq7@en@git.example.com', ['zq7', 'en@']],
+    ['https://zq7only', ['zq7only']],
+  ];
+  for (const [entry, fragments] of shapes) {
+    assert.throws(() => withCreds(`https://ok:fine@good.example.org ${entry}`), (e) =>
+      e instanceof ConfigError && e.message.includes('entry 2') && fragments.every((f) => !e.message.includes(f)), entry);
+  }
+  throwsConfig(() => withCreds('https://u:1234/abc@git.example.com'), 'entry 1', 'git.example.com');
+});
+
+test('credential entries: an unencoded @ in the token is refused (percent-encode it as %40)', () => {
+  throwsConfig(() => withCreds('https://u:p@ss@git.example.com'), 'entry 1', '%40');
+  assert.equal(withCreds('https://u:p%40ss@git.example.com').gitCredentials, 'https://u:p%40ss@git.example.com');
 });
 
 // ---- secrets from files ----
