@@ -136,6 +136,16 @@ test('isRisky: the floor lets text, layout and plain links pass', () => {
   assert.equal(isRisky('style.css', 'a { color: red }', 'a { color: blue }'), false);
 });
 
+test('isRisky: any change inside a script element', () => {
+  const page = (body) => `<p>a</p>\n<script>\n  init();\n${body}</script>\n`;
+  assert.equal(isRisky('a.html', page(''), page('  fetch("/steal");\n')), true, 'a changed inline script body');
+  assert.equal(isRisky('a.svg', '<svg><script>a()</script></svg>', '<svg><script>b()</script></svg>'), true, 'an SVG script');
+  assert.equal(isRisky('a.html', '<script>a()</script><script>b()</script>', '<script>b()</script><script>a()</script>'), true, 'two scripts swapped');
+  assert.equal(isRisky('a.html', '<script>a()</script><p>x</p><script>b()</script>', '<script>a()</script><p>x</p>'), true, 'a script removed');
+  assert.equal(isRisky('a.html', '<p>a</p><script>a()', '<p>a</p><script>b()'), true, 'an unclosed script runs to the end');
+  assert.equal(isRisky('a.html', '<script>a()</script>\n<p>x</p>', '<script>a()</script>\n<p>y</p>'), false, 'a change outside any script');
+});
+
 test('isRisky stays fast on large input', () => {
   const M = 1 << 20;
   const started = Date.now();

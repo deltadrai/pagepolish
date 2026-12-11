@@ -138,6 +138,8 @@ export async function diffWorkdir(dir, snapshot) {
 // (spec 6.6). Linear in the text (the agent writes it).
 
 const SCRIPT_FILE = /\.[cm]?js$/i;
+// An element's code: from "<script" to its end tag, or to the end of the text.
+const SCRIPT_REGION = /<script\b[\s\S]*?(?:<\/script\s*>|$)/gi;
 // Counted in the squashed text: any count going up is risky.
 const TOKENS = ['<script', '<iframe', '<frame', '<object', '<embed', 'javascript:'];
 // Counted in the collapsed text: a handler attribute starts after whitespace,
@@ -165,11 +167,19 @@ function tally(text) {
   return [...TOKENS.map((token) => count(squashed, token)), (collapsed.match(HANDLER) ?? []).length];
 }
 
+// Whether the script regions of the two texts differ, in order, in number or content.
+function scriptsChanged(before, after) {
+  const [b, a] = [before, after].map((text) => text.match(SCRIPT_REGION) ?? []);
+  return b.length !== a.length || b.some((region, i) => region !== a[i]);
+}
+
 // True when the change of `file` from `before` to `after` changes a script
-// file or adds a script, frame, object, embed, event handler or javascript:.
+// file or a script element, or adds a script, frame, object, embed, event
+// handler or javascript:.
 export function isRisky(file, before, after) {
   if (before === after) return false;
   if (SCRIPT_FILE.test(file)) return true;
+  if (scriptsChanged(before, after)) return true;
   const [old, now] = [before, after].map(tally);
   return now.some((n, i) => n > old[i]);
 }
