@@ -10,6 +10,9 @@
  *   on a preview the round's status, summary, warnings and diff, "Send to
  *   agent" (the next round), "Publish" and "Discard"; on a folder page
  *   "Send to agent" and the page's last agent edit with its backup.
+ * The agent writes the preview, and a page runs in the browser with the
+ * editor's rights: a round with warnings is never loaded by itself, only
+ * through an explicit link.
  * Server and comment text only ever goes in as textContent.
  * One file, no build step, no dependencies. */
 (function () {
@@ -26,6 +29,7 @@
       changes: 'Changes', loading: 'Loading …', round: function (n) { return 'Round ' + n + ': '; },
       reviewBy: function (name) { return 'Review by ' + name + ': '; },
       backup: function (names) { return 'Backup: ' + names; },
+      openAnyway: 'Open the preview anyway',
       published: 'Published.', discarded: 'Discarded; the threads are open again.', failedRequest: 'The request failed.',
       phase: {
         new: 'No round yet', queued: 'Queued …', running: 'The agent is revising the page …', ready: 'Preview ready',
@@ -43,6 +47,7 @@
       changes: 'Änderungen', loading: 'Wird geladen …', round: function (n) { return 'Runde ' + n + ': '; },
       reviewBy: function (name) { return 'Review von ' + name + ': '; },
       backup: function (names) { return 'Sicherung: ' + names; },
+      openAnyway: 'Vorschau trotzdem öffnen',
       published: 'Veröffentlicht.', discarded: 'Verworfen; die Diskussionen sind wieder offen.', failedRequest: 'Die Anfrage ist fehlgeschlagen.',
       phase: {
         new: 'Noch keine Runde', queued: 'In der Warteschlange …', running: 'KI überarbeitet die Seite …', ready: 'Vorschau bereit',
@@ -60,6 +65,7 @@
 
   var me = null, timer = 0, leaving = false, annotating = false, acting = false, problem = '', notice = '';
   var seenBusy = false; // this page has seen the agent at work on it
+  var held = false; // a round with warnings ended: this page was not loaded again
   var diffOpen = false, diffText = null;
   try {
     notice = sessionStorage.getItem(NOTICE_KEY) || '';
@@ -147,8 +153,9 @@
 
   // Follows what happened while the bar watched: a published or discarded
   // review sends the browser to the live page; once the agent is done with
-  // this page, the page is loaded again to show its new content. True when
-  // the page is being left.
+  // this page, the page is loaded again to show its new content, unless the
+  // round has warnings (the bar then shows them and a link). True when the
+  // page is being left.
   function follow() {
     if (leaving || !editing()) return leaving;
     var r = review(), j = job();
@@ -164,7 +171,9 @@
     if (seenBusy && !now) {
       seenBusy = false;
       var changed = r ? lastRound(r) && lastRound(r).files.length : j && j.status === 'done' && j.files.length;
-      if (changed) {
+      if (changed && r && lastRound(r).warnings.length) {
+        held = true;
+      } else if (changed) {
         leaving = true;
         location.reload();
         return true;
@@ -298,6 +307,11 @@
     if (r.notice) parts.push(el('div', 'warning', r.notice));
     var warnings = round && !running ? round.warnings : [];
     if (warnings.length) parts.push(el('ul', 'warnings', null, warnings.map(function (w) { return el('li', 'warning', w); })));
+    if (held && warnings.length) {
+      var anyway = link(previewUrl(r), t.openAnyway);
+      anyway.className = 'open-anyway';
+      parts.push(el('div', 'row', null, [anyway]));
+    }
     var committed = r.rounds.some(function (x) { return x.commit; });
     if (committed) {
       var details = el('details', 'diff', null, [el('summary', '', t.changes), el('pre', '', diffText)]);
@@ -321,6 +335,7 @@
     var names = Object.keys(j.backups || {}).map(function (rel) { return j.backups[rel].split('/').pop(); });
     if (j.status === 'done' && names.length) parts.push(el('div', 'backup', t.backup(names.join(', '))));
     if (j.status === 'refused' || j.status === 'conflict' || j.status === 'failed') parts.push(el('div', 'message error', j.message));
+    else if (j.status === 'done' && j.message) parts.push(el('div', 'message', j.message));
   }
 
   function render() {

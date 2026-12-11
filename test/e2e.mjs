@@ -396,6 +396,65 @@ async function folderEdits(anna) {
   check(llmLines().includes('REVIEW refuse') && fs.readFileSync(path.join(davRoot, 'team x', 'notiz.html'), 'utf8') === NOTE, 'folder: the refused edit is not written');
 }
 
+// The bar on its own, against scripted api/me answers (no server): a preview
+// whose round ends with warnings is not loaded again by itself, the bar shows
+// the warnings and a link instead; a round without warnings reloads it. A
+// finished folder edit shows its message (the reviewer's warning in "warn").
+async function barGates() {
+  const context = await browser.newContext({ locale: 'en-US' });
+  const bar = fs.readFileSync(path.join(repoRoot, 'public', 'bar.js'), 'utf8');
+  const loads = [];
+  let me = null;
+  await context.route('http://bar.test/**', (route) => {
+    const { pathname } = new URL(route.request().url());
+    if (pathname === '/_pagepolish/bar.js') return route.fulfill({ contentType: 'text/javascript; charset=utf-8', body: bar });
+    if (pathname === '/_pagepolish/api/me') return route.fulfill({ contentType: 'application/json', body: JSON.stringify(me) });
+    if (!pathname.endsWith('.html')) return route.fulfill({ status: 404, body: '' });
+    loads.push(pathname);
+    return route.fulfill({ contentType: 'text/html; charset=utf-8', body: '<!doctype html><html><body><h1>Seite</h1><script src="/_pagepolish/bar.js" defer></script></body></html>' });
+  });
+  const who = { page: await context.newPage() };
+  const user = { id: 'anna', name: 'Anna', roles: { view: true, comment: false, edit: true } };
+  const ID = '0123456789';
+  const PREVIEW = `/_pagepolish/preview/${ID}/a.html`;
+  const onPreview = (phase, round) => ({
+    user, token: 't', context: { kind: 'preview', site: 'sample', scope: ID, page: 'a.html', live: '/sample/a.html', openThreads: 0 },
+    reviews: [{ id: ID, site: 'sample', requester: 'Anna', status: 'open', phase, preview: `/_pagepolish/preview/${ID}/`, error: null, notice: null, rounds: [round] }],
+  });
+  const round = (more) => ({ n: 1, status: 'running', files: [], summary: '', warnings: [], commit: null, error: null, ...more });
+  const finished = (warnings) => onPreview('ready', round({ status: 'ready', files: ['a.html'], summary: 'Geändert.', commit: 'c0ffee', warnings }));
+
+  // A round with warnings: no reload, the warnings and an explicit link.
+  me = onPreview('running', round());
+  await who.page.goto(`http://bar.test${PREVIEW}`);
+  check(await barShows(who, '.status', /^Round 1: The agent is revising the page …$/), 'bar alone: the preview of a running round');
+  me = finished(['reviewer: adds a tracking pixel']);
+  check(await barShows(who, '.warnings', /adds a tracking pixel/, 10_000), 'bar alone: a round with warnings shows them');
+  await sleep(4000);
+  check(loads.length === 1, `bar alone: a round with warnings does not reload the preview (${loads.length} loads)`);
+  const anyway = inBar(who, 'a.open-anyway');
+  check(await anyway.count() === 1 && await anyway.innerText() === 'Open the preview anyway' && await anyway.getAttribute('href') === PREVIEW,
+    'bar alone: the bar offers "Open the preview anyway" instead');
+
+  // A round without warnings: the preview is loaded again by itself.
+  loads.length = 0;
+  me = onPreview('running', round());
+  await who.page.goto(`http://bar.test${PREVIEW}`);
+  await barShows(who, '.status', /revising/);
+  me = finished([]);
+  check(await until(async () => loads.length === 2, 10_000), 'bar alone: a round without warnings reloads the preview');
+
+  // A finished folder edit with a reviewer warning ([review] folder = "warn").
+  const message = 'Published. Backup: p.2026-12-11-1051.html. reviewer: adds a form';
+  me = {
+    user, token: 't', context: { kind: 'folder', site: null, scope: 'folder', page: 'p.html', live: '/p.html', openThreads: 0 }, reviews: [],
+    folderEdit: { id: 'j1', page: 'p.html', status: 'done', files: ['p.html'], backups: { 'p.html': 'p.2026-12-11-1051.html' }, message },
+  };
+  await who.page.goto('http://bar.test/p.html');
+  check(await barShows(who, '.message', new RegExp(`^${message.replace(/\./g, '\\.')}$`)), 'bar alone: a finished folder edit shows its message');
+  await context.close();
+}
+
 // ben (comment, not edit) may not send, publish or discard; nobody may from another origin.
 async function guards(anna, ben, reviewId) {
   await visit(ben, SHEET_URL);
@@ -428,6 +487,7 @@ async function guards(anna, ben, reviewId) {
 try {
   check(await until(async () => (await fetch(`${BASE}/healthz`)).ok, 30_000, 200), 'the server starts');
   browser = await chromium.launch();
+  await barGates();
   const anna = await person('anna', 'de-DE');
   const ben = await person('ben', 'en-US');
 

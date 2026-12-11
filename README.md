@@ -359,6 +359,11 @@ Read this before you give it to others.
   repositories.
 - **`edit` can change anything** on a site, scripts included, through the
   agent. Give it to the people you would let edit the sites.
+- **Agent-written previews run in your browser with your rights.** The agent
+  writes the preview, and anyone who can comment can ask it for something.
+  Read a round's warnings before you open its preview. The bar never loads a
+  preview whose round has warnings by itself: it shows the warnings and an
+  **Open the preview anyway** link.
 - **Folder pages go live at once.** Nobody sees a folder edit before it is
   published, so it is written only if two checks agree. First, a small fixed
   check, best effort and not a boundary (it parses no HTML), refuses added
