@@ -1,0 +1,108 @@
+# How it works
+
+```
+┌ any page ───────────────────────────────────────────────────────────────┐
+│  Anna: "Make the price table wider."                                    │
+│  Ben:  "+1, and the footer date is wrong."                              │
+├─────────────────────────────────────────────────────────────────────────┤
+│  pagepolish bar:  2 open threads · [Send to agent]                      │
+└─────────────────────────────────────────────────────────────────────────┘
+```
+
+## What it serves
+
+| Kind | Source | Where | When the agent edits |
+|---|---|---|---|
+| Git site | any git remote over HTTPS | `/<site>/` | on a review branch, in rounds, with a preview; a human publishes |
+| Folder pages | one WebDAV folder (Nextcloud, ownCloud, ...) | `/` | in place, at once, with a dated backup next to the file |
+
+Comments, review state and the configuration live as plain JSON and TOML in
+one git repository that you own (the state repository). They survive the
+container and can be read without pagepolish.
+
+## Comments
+
+Every HTML page the server serves gets the bar and Annotate (a pinned,
+vendored copy of `@reviewjs/annotate`). Users with the `comment` role write
+comments on the page. Colleagues see new comments and replies within a few
+seconds. Resolve a thread you do not want sent.
+
+Comments are stored in the state repository as
+`comments/<scope>/<page>.json`. The scope says where a discussion lives:
+
+| Scope | Page |
+|---|---|
+| `live~<site>` | the live pages of a git site |
+| `folder` | folder pages |
+| `<review id>` | the preview pages of one review |
+
+The server writes comments to disk at once. It commits and pushes them in
+the background, about once a minute and on shutdown.
+
+## Git sites
+
+1. **Send.** On a live page, an `edit` user presses **Send to agent**. All
+   open threads of that site (all its pages) go to the agent. A review starts
+   on a new branch, `review/<id>`.
+2. **Round.** The agent edits a throwaway copy of the site folder. The server
+   commits the allowed changes, pushes `review/<id>` to the site's remote and
+   takes you to the preview, `/_pagepolish/preview/<id>/<page>`. The agent's
+   answer to each thread is posted as a reply.
+3. **More rounds.** Comment on the preview and press **Send to agent** again.
+4. **Preview.** The bar shows the round's status, the changes (diff) and the
+   history. A round that adds scripts, frames or event handlers, or that the
+   reviewer refuses (see the [Security model](security.md)), carries a
+   warning. A warning does not stop you; publishing is your decision.
+5. **Publish** rebases `review/<id>` onto the default branch, pushes it, and
+   removes the review branch. The threads are resolved. **Discard** deletes
+   the branch and opens the threads again. With `publish = "branch"` on the
+   site, publishing only pushes `review/<id>` and a human merges it.
+
+The default branch is polled. Commits pushed by other means show up within
+`PAGEPOLISH_POLL_SECONDS`.
+
+Site rules for the agent go in `PAGEPOLISH.md` (or `PAGES.md`) at the root of
+the repository, on the default branch.
+
+## Folder pages
+
+Files in the WebDAV folder are served at `/` (`/offer.html`,
+`/team-x/plan.html`). A git site with the same name hides a folder of that
+name.
+
+1. **Send to agent** on a folder page takes that page's open threads.
+2. The server copies the page and the files it uses (relative `src`, `href`
+   and CSS `url()` in the same folder or below, if they are `.css`, `.js`,
+   `.svg` or `.txt`) into a throwaway copy. Other pages it links to are not
+   copied: an edit changes one page, so send from each page. The agent edits
+   that copy. Only those files may change: no new, removed or renamed files,
+   no dotfiles.
+3. The change is written only if the fixed check and the reviewer agent both
+   accept it (see the [Security model](security.md)). Otherwise nothing is
+   written, the threads stay open, and the bar says why.
+4. For each changed file the server first copies the original next to it as
+   `<name>.YYYY-MM-DD-HHMM.<ext>` (server local time; UTC in the image unless
+   you set `TZ`; a second backup in the same minute gets `-2`, then `-3`,
+   before the extension), then writes the new content. If anyone changed a file
+   meanwhile, or a write fails, nothing more is written, and the server writes
+   back the original content it read (from memory) to the files already
+   written and to the one whose write failed. If that fails too, the bar says
+   the edit may be partly written. The backups stay next to the files as your
+   manual undo.
+5. **Undo = rename the backup back** (in your file manager). Nextcloud's file
+   versions are a second net.
+
+Site rules for a folder page go in a `PAGEPOLISH.md` (or `PAGES.md`) in the
+page's folder.
+
+## Roles
+
+| Role | May |
+|---|---|
+| `view` | see sites, folder pages and previews |
+| `comment` | view, and comment on every page |
+| `edit` | comment, send to agent, publish, discard |
+
+A higher role includes the lower ones. Roles apply to the whole installation,
+not to single sites. No session means no content: every path, files
+included, goes to the login first.
