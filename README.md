@@ -184,6 +184,24 @@ To add a site later, add a `[[site]]` entry to `pagepolish.toml` and push. The
 server picks it up within `PAGEPOLISH_POLL_SECONDS` (2 minutes by default). It
 needs no restart and no change to the proxy.
 
+### 7. Before you go live
+
+- Read the [Security model](#security-model). It says whom you trust with
+  what.
+- With folder pages: check that your WebDAV server answers `412` to a `COPY`
+  with `Overwrite: F` onto a file that exists. pagepolish relies on it to
+  never overwrite an earlier backup when it picks a backup name. It is
+  tested against the test suite's fake WebDAV server only. With two files
+  `a.txt` and `b.txt` in the folder:
+
+  ```sh
+  curl -u pages-bot -s -o /dev/null -w '%{http_code}\n' -X COPY -H 'Overwrite: F' \
+    -H 'Destination: https://cloud.example.com/remote.php/dav/files/pages-bot/pages/b.txt' \
+    https://cloud.example.com/remote.php/dav/files/pages-bot/pages/a.txt
+  ```
+
+  This must print `412`, and `b.txt` must be unchanged.
+
 ## How it works
 
 ### Comments
@@ -250,8 +268,11 @@ name.
    `<name>.YYYY-MM-DD-HHMM.<ext>` (server local time; UTC in the image unless
    you set `TZ`; a second backup in the same minute gets `-2`, then `-3`,
    before the extension), then writes the new content. If anyone changed a file
-   meanwhile, nothing more is written, and files already written are restored
-   from their backups.
+   meanwhile, or a write fails, nothing more is written, and the server writes
+   back the original content it read (from memory) to the files already
+   written and to the one whose write failed. If that fails too, the bar says
+   the edit may be partly written. The backups stay next to the files as your
+   manual undo.
 5. **Undo = rename the backup back** (in your file manager). Nextcloud's file
    versions are a second net.
 
@@ -335,10 +356,13 @@ in force. At start the server needs a valid file.
 
 ### The data volume
 
-Everything is under `/data`. Losing it loses nothing that matters: comments,
-reviews and the configuration are in the state repository, and the clones and
-caches come back. Users have to log in again, because the session key is
-generated on the first start and kept in the volume.
+Everything is under `/data`. Comments, reviews and the configuration live in
+the state repository, and the clones and caches come back. But the server
+pushes its changes there only every `PAGEPOLISH_STATE_PUSH_SECONDS` (60 by
+default), so losing the volume loses what was not pushed yet: up to that many
+seconds of comments and review changes, more while the state repository
+cannot be reached. Run logs are lost too. Users have to log in again, because
+the session key is generated on the first start and kept in the volume.
 
 | Path | Holds |
 |---|---|
