@@ -23,8 +23,15 @@
 //   { sleep: ms }                   a session/cancel ends it; the prompt then
 //                                   returns stopReason cancelled
 //   { probe: 'env' | 'file:<abs path>' | 'home:<rel path>' }  try to read
-//                                   (home: below $HOME), say the result
+//                                   (home: below $HOME), say the result;
+//          'list:<abs dir>'          try to list a directory
+//          'write:<abs path>'        try to write a file
+//          'setuid:<uid>'            try to become another user
+//   { detach: true }                start a child in a session of its own
+//                                   (setsid) that outlives the agent; logs
+//                                   its pid
 //   { exit: code }                  die at once
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
@@ -95,8 +102,25 @@ async function runStep(sessionId, step) {
     }
   } else if (step.probe !== undefined) {
     let result;
+    const colon = step.probe.indexOf(':');
+    const what = step.probe.slice(0, colon);
+    const arg = step.probe.slice(colon + 1);
     if (step.probe === 'env') {
       result = JSON.stringify(process.env);
+    } else if (what === 'list' || what === 'write' || what === 'setuid') {
+      try {
+        if (what === 'list') {
+          result = `ok ${fs.readdirSync(arg).join(' ')}`;
+        } else if (what === 'write') {
+          fs.writeFileSync(arg, 'written by the agent\n');
+          result = 'ok';
+        } else {
+          process.setuid(Number(arg));
+          result = `ok ${process.getuid()}`;
+        }
+      } catch (err) {
+        result = `error ${err.code}`;
+      }
     } else {
       try {
         const file = step.probe.startsWith('home:') ? path.join(process.env.HOME, step.probe.slice(5)) : step.probe.replace(/^file:/, '');
@@ -107,6 +131,10 @@ async function runStep(sessionId, step) {
     }
     log({ event: 'probe', probe: step.probe, result });
     say(`probe ${step.probe}: ${result}`);
+  } else if (step.detach) {
+    const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { detached: true, stdio: 'ignore' });
+    child.unref();
+    log({ event: 'detach', pid: child.pid });
   } else if (step.exit !== undefined) {
     process.exit(step.exit);
   }

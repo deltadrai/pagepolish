@@ -1,9 +1,10 @@
 #!/bin/sh
 # Install Mistral Vibe from the hash-locked requirements into <prefix>:
 #   <prefix>/lib   the packages (pip --target)
-#   <prefix>/bin   vibe and vibe-app-server, side by side. The vibe launcher
-#                  starts vibe-app-server from the directory of its own
-#                  (resolved) argv[0], so both must be real scripts there.
+#   <prefix>/bin   vibe, vibe-app-server and vibe-acp (what pagepolish
+#                  starts), side by side. The vibe launcher starts
+#                  vibe-app-server from the directory of its own (resolved)
+#                  argv[0], so both must be real scripts there.
 # Usage: install-vibe.sh <requirements.txt> <prefix> [python]
 set -eu
 req=$1 prefix=$2 python=${3:-python3}

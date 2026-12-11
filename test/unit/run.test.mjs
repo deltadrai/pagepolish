@@ -520,3 +520,18 @@ test('runAgent never sweeps as the server\'s own uid', async () => {
   await runAgent({ agent, workdir, prompt: 'x', sessionId: null, runDir, home, uid: process.getuid(), gid: process.getgid(), processes: { sweep } });
   assert.equal(swept, false);
 });
+
+// Changing from one non-root uid to another keeps a process's capabilities,
+// and the server's are ambient (image/entrypoint.sh), so they would pass on to
+// the agent. Started as another uid, the agent goes through setpriv, which
+// drops them and sets no_new_privs. In the image test/sandbox.mjs checks the
+// real case; here the uid is the test's own.
+test('runAgent started with a uid gives the agent no capabilities and no_new_privs', async () => {
+  const { workdir, home, runDir } = setup();
+  const { agent, events } = fake([{ probe: 'file:/proc/self/status' }]);
+  const result = await runAgent({ agent, workdir, prompt: 'x', sessionId: null, runDir, home, uid: process.getuid(), gid: process.getgid(), processes: { sweep: async () => null } });
+  assert.equal(result.error, null);
+  const status = events().find((e) => e.event === 'probe').result;
+  assert.match(status, /^NoNewPrivs:\s+1$/m);
+  for (const set of ['CapInh', 'CapPrm', 'CapEff', 'CapAmb']) assert.match(status, new RegExp(`^${set}:\\s+0+$`, 'm'));
+});

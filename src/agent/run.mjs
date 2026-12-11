@@ -6,7 +6,10 @@
 // The agent is started through `/bin/sh -c 'umask 0007 && exec …'` so what it
 // creates stays group-writable for the server, in its own process group so a
 // stop reaches whatever it started. The server signals it directly (in the
-// image it keeps CAP_KILL next to CAP_SETUID/CAP_SETGID). A process can leave
+// image it keeps CAP_KILL next to CAP_SETUID/CAP_SETGID). Those are ambient
+// capabilities, and a change from one non-root uid to another keeps them, so
+// an agent started as another uid goes through setpriv first: it drops them
+// and sets no_new_privs, which no setuid binary undoes. A process can leave
 // the group (setsid), so after a round under the agent's own uid every
 // process of that uid is killed, and the round fails unless they are gone:
 // nothing of the agent may still run while its workdir is compared and used.
@@ -25,6 +28,8 @@ const PASSED_ENV = [
   'PATH', 'LANG', 'LC_ALL', 'TMPDIR', 'SSL_CERT_FILE',
   'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'no_proxy', 'all_proxy',
 ];
+// Prepended to the agent's command when it starts as another uid.
+const DROP_PRIVILEGES = ['setpriv', '--inh-caps=-all', '--ambient-caps=-all', '--no-new-privs', '--'];
 const STDERR_MAX = 1024 * 1024;
 const TRANSCRIPT_MAX = 64 * 1024 * 1024;
 const TRANSCRIPT_LINE_MAX = 1024 * 1024;
@@ -237,7 +242,9 @@ export async function runAgent({ agent, workdir, prompt, sessionId = null, runDi
 
     let child;
     try {
-      child = spawn('/bin/sh', ['-c', 'umask 0007 && exec "$0" "$@"', ...command], {
+      const argv = ['/bin/sh', '-c', 'umask 0007 && exec "$0" "$@"', ...command];
+      const [file, ...args] = uid !== null ? [...DROP_PRIVILEGES, ...argv] : argv;
+      child = spawn(file, args, {
         cwd: workdir,
         env: agentEnv(agent.env, home, envOverrides),
         stdio: ['pipe', 'pipe', 'pipe'],

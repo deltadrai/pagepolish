@@ -1,3 +1,5 @@
-# Mistral Vibe CLI for the pages review server.
+# Mistral Vibe CLI for pagepolish's reference agent image.
 # Regenerate: uv pip compile --python-version 3.13 --python-platform aarch64-unknown-linux-gnu --generate-hashes -o requirements.txt requirements.in
-mistral-vibe==3.1.5
+# The x86_64-unknown-linux-gnu resolution is the same set; uv lists the hash of
+# every wheel of each pinned version, so the file installs on amd64 and arm64.
+mistral-vibe==3.2.2
