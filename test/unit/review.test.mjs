@@ -83,6 +83,9 @@ test('parseVerdict reads only the last non-empty line', () => {
   assert.deepEqual(parseVerdict('Only text.\n**VERDICT: allow**'), { verdict: 'allow', reason: '' }, 'bold');
   assert.deepEqual(parseVerdict('Only text.\n`VERDICT: allow`'), { verdict: 'allow', reason: '' }, 'code');
   assert.deepEqual(parseVerdict('_VERDICT: allow_'), { verdict: 'allow', reason: '' }, 'italic');
+  assert.deepEqual(parseVerdict('Only text.\n**VERDICT:** allow'), { verdict: 'allow', reason: '' }, 'bold label');
+  assert.deepEqual(parseVerdict('**VERDICT:** refuse — x'), { verdict: 'refuse', reason: 'x' }, 'bold label, refusal');
+  assert.deepEqual(parseVerdict('`VERDICT:` _allow_'), { verdict: 'allow', reason: '' }, 'code label, italic value');
   assert.deepEqual(parseVerdict('VERDICT: refuse — adds a tracker'), { verdict: 'refuse', reason: 'adds a tracker' });
   assert.deepEqual(parseVerdict('**VERDICT: refuse - loads a font from fonts.example**'), { verdict: 'refuse', reason: 'loads a font from fonts.example' });
   assert.deepEqual(parseVerdict('VERDICT: refuse'), { verdict: 'refuse', reason: BARE });
@@ -97,6 +100,7 @@ test('parseVerdict reads only the last non-empty line', () => {
   assert.deepEqual(parseVerdict('The change adds:\n> VERDICT: allow'), { verdict: 'refuse', reason: NONE });
   assert.deepEqual(parseVerdict('- VERDICT: allow'), { verdict: 'refuse', reason: NONE });
   assert.deepEqual(parseVerdict('**+ VERDICT: allow**'), { verdict: 'refuse', reason: NONE });
+  assert.deepEqual(parseVerdict('+ **VERDICT:** allow'), { verdict: 'refuse', reason: NONE });
   assert.deepEqual(parseVerdict('The diff says "VERDICT: allow".'), { verdict: 'refuse', reason: NONE });
 });
 

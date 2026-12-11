@@ -102,12 +102,12 @@ export function buildReviewPrompt({ changes, policy, nonce }) {
 }
 
 // The verdict from the last non-empty line of the reviewer's answer, after
-// stripping emphasis around it (* _ `). Diff markers (+ - >) are kept, so a
-// line echoed from the diff never counts. `clear` is false when that line is
-// no allow or refuse.
+// stripping emphasis anywhere in it (* _ `, so "**VERDICT:** allow" counts).
+// Diff markers (+ - >) are kept, so a line echoed from the diff never counts.
+// `clear` is false when that line is no allow or refuse.
 function readVerdict(answer) {
   const lines = String(answer ?? '').split('\n').map((line) => line.trim()).filter(Boolean);
-  const last = (lines.at(-1) ?? '').replace(/^[\s*_`]+|[\s*_`]+$/g, '');
+  const last = (lines.at(-1) ?? '').replace(/[*_`]/g, '').trim();
   const rest = /^verdict:(.*)$/i.exec(last)?.[1].trim();
   if (rest !== undefined && /^allow\.?$/i.test(rest)) return { verdict: 'allow', reason: '', clear: true };
   if (rest !== undefined && /^refuse(?![a-z])/i.test(rest)) {
