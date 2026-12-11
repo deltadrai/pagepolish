@@ -13,7 +13,7 @@ import path from 'node:path';
 import { buildPrompt, parseReplies } from './agent/prompt.mjs';
 import { askReviewer, riskyPaths, textChanges } from './agent/review.mjs';
 import { PreconditionFailed, WebDavError } from './webdav.mjs';
-import { diffWorkdir, readRegular } from './workdir.mjs';
+import { CHANGED_FILE_MAX, diffWorkdir, readRegular } from './workdir.mjs';
 
 export class FolderEditError extends Error {
   constructor(status, message) {
@@ -215,12 +215,13 @@ export class FolderEdits {
       }
 
       const diff = await diffWorkdir(work, prepared.snapshot);
+      if (diff.limit) return finish('refused', `The agent changed too much (${diff.limit}); nothing was changed.`);
       const others = [...diff.added, ...diff.deleted, ...diff.dotfiles, ...diff.special];
       if (others.length) {
         return finish('refused', `The agent created, deleted or touched files it may not (${listed(others)}); nothing was changed.`);
       }
       const after = new Map();
-      for (const rel of diff.modified) after.set(rel, await readRegular(path.join(work, rel)));
+      for (const rel of diff.modified) after.set(rel, await readRegular(path.join(work, rel), CHANGED_FILE_MAX));
       await this.agent.discard(work);
       work = null;
 

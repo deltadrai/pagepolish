@@ -430,6 +430,9 @@ Read this before you give it to others.
   `run_typescript`, `search_tool_functions`, `skill` and `wait` run without
   asking pagepolish for permission. File access inside `run_typescript` does
   ask. The fences above still hold.
+- **Size of a change.** The server reads what the agent changed into memory:
+  a round or folder edit that writes a file over 10 MiB, or more than 500
+  files or 50 MiB in all, is undone and says so.
 - **Rounds run one at a time** per installation. Cost and turn limits are the
   agent's own configuration; the per-round time limit is yours
   (`[agent] time_limit`).

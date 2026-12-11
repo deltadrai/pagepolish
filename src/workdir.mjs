@@ -10,18 +10,29 @@ import path from 'node:path';
 
 const DIR_MODE = 0o2770;
 const FILE_MODE = 0o660;
-// What changed is read into the server's memory: a larger file is refused unread.
-const CHANGED_FILE_MAX = 10 * 1024 * 1024;
+// What changed is read into the server's memory, and the reviewer's diff is
+// built from it: a larger file, or what goes past the totals, is refused unread.
+export const CHANGED_FILE_MAX = 10 * 1024 * 1024;
+const CHANGED_TOTAL_MAX = 50 * 1024 * 1024;
+const CHANGED_COUNT_MAX = 500;
 
 const sha1 = (data) => crypto.createHash('sha1').update(data).digest('hex');
 const hidden = (rel) => rel.split('/').some((segment) => segment.startsWith('.'));
 
+const tooLarge = (abs) => Object.assign(new Error(`larger than allowed: ${abs}`), { code: 'EFBIG' });
+
 // The bytes of a regular file, never through a symlink at the last component.
-export async function readRegular(abs) {
+// More than `max` bytes (by the opened file's own size) is refused unread,
+// with code EFBIG.
+export async function readRegular(abs, max = Infinity) {
   const handle = await fs.open(abs, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
-    if (!(await handle.stat()).isFile()) throw new Error(`not a regular file: ${abs}`);
-    return await handle.readFile();
+    const stat = await handle.stat();
+    if (!stat.isFile()) throw new Error(`not a regular file: ${abs}`);
+    if (stat.size > max) throw tooLarge(abs);
+    const data = await handle.readFile();
+    if (data.length > max) throw tooLarge(abs); // grew while it was read
+    return data;
   } finally {
     await handle.close();
   }
@@ -102,15 +113,30 @@ export async function prepareWorkdir({ base, from, files, name = null }) {
   return { dir, snapshot };
 }
 
-const unreadable = (err) => err.code === 'EACCES' || err.code === 'EPERM' || err.code === 'ELOOP';
+const unreadable = (err) => ['EACCES', 'EPERM', 'ELOOP', 'EFBIG'].includes(err.code);
 
 // What changed in `dir` against `snapshot`. Dotfiles and dot-directories go
 // into `dotfiles` (not looked into), anything neither a regular file nor a
 // directory (symlink, fifo, socket, device), unreadable or over
-// CHANGED_FILE_MAX into `special`.
+// CHANGED_FILE_MAX into `special`. Once the modified and added files come to
+// more than CHANGED_COUNT_MAX or CHANGED_TOTAL_MAX bytes, every further
+// changed file is special too and `limit` says which total was passed (else
+// null). Files are taken in name order, an added file's size is checked
+// before it is read.
 export async function diffWorkdir(dir, snapshot) {
-  const result = { modified: [], added: [], deleted: [], dotfiles: [], special: [] };
+  const result = { modified: [], added: [], deleted: [], dotfiles: [], special: [], limit: null };
   const seen = new Set();
+  let count = 0;
+  let total = 0;
+  // Whether one more changed file of `size` bytes stays within the totals.
+  const fits = (size) => {
+    if (!result.limit && count + 1 > CHANGED_COUNT_MAX) result.limit = `more than ${CHANGED_COUNT_MAX} changed files`;
+    if (!result.limit && total + size > CHANGED_TOTAL_MAX) result.limit = `more than ${CHANGED_TOTAL_MAX / 1024 / 1024} MiB of changed files`;
+    if (result.limit) return false;
+    count += 1;
+    total += size;
+    return true;
+  };
   async function walk(rel) {
     let entries;
     try {
@@ -120,6 +146,7 @@ export async function diffWorkdir(dir, snapshot) {
       result.special.push(rel);
       return;
     }
+    entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
     for (const entry of entries) {
       const child = rel ? `${rel}/${entry.name}` : entry.name;
       if (entry.name.startsWith('.')) {
@@ -129,27 +156,29 @@ export async function diffWorkdir(dir, snapshot) {
       } else if (!entry.isFile()) {
         result.special.push(child);
       } else {
+        const added = !snapshot.has(child);
         let data;
         try {
-          if ((await fs.lstat(path.join(dir, child))).size > CHANGED_FILE_MAX) {
+          const { size } = await fs.lstat(path.join(dir, child));
+          if (size > CHANGED_FILE_MAX || (added && !fits(size))) {
             result.special.push(child);
             continue;
           }
-          data = await readRegular(path.join(dir, child));
+          data = await readRegular(path.join(dir, child), CHANGED_FILE_MAX);
         } catch (err) {
           if (!unreadable(err)) throw err;
           result.special.push(child);
           continue;
         }
         seen.add(child);
-        if (!snapshot.has(child)) result.added.push(child);
-        else if (snapshot.get(child) !== sha1(data)) result.modified.push(child);
+        if (added) result.added.push(child);
+        else if (snapshot.get(child) !== sha1(data)) (fits(data.length) ? result.modified : result.special).push(child);
       }
     }
   }
   await walk('');
   for (const rel of snapshot.keys()) if (!seen.has(rel)) result.deleted.push(rel);
-  for (const list of Object.values(result)) list.sort();
+  for (const key of ['modified', 'added', 'deleted', 'dotfiles', 'special']) result[key].sort();
   return result;
 }
 

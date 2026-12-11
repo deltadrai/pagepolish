@@ -94,7 +94,7 @@ test('diffWorkdir sees modified, added, deleted, dotfiles and special files', as
   const from = source();
   const { dir, snapshot } = await prepareWorkdir({ base: tmpDir('base-'), from, files: null });
   const before = await diffWorkdir(dir, snapshot);
-  assert.deepEqual(before, { modified: [], added: [], deleted: [], dotfiles: [], special: [] });
+  assert.deepEqual(before, { modified: [], added: [], deleted: [], dotfiles: [], special: [], limit: null });
 
   fs.writeFileSync(path.join(dir, 'index.html'), '<h1>hello</h1>\n');
   fs.writeFileSync(path.join(dir, 'team x', 'plan ü.html'), '<p>plan</p>', 'utf8'); // rewritten, same content
@@ -116,6 +116,7 @@ test('diffWorkdir sees modified, added, deleted, dotfiles and special files', as
     deleted: ['img/logo.svg'],
     dotfiles: ['.hidden', '.secret', 'img/.x'],
     special: ['passwd.html', 'pipe', 'sub/etc'],
+    limit: null,
   });
 });
 
@@ -145,6 +146,56 @@ test('diffWorkdir: a file over 10 MiB is special, not read', async () => {
   assert.deepEqual(diff.added, ['limit.txt']);
   assert.deepEqual(diff.special, ['huge.txt', 'index.html']);
   assert.deepEqual(diff.modified, []);
+});
+
+// The descriptor's own size counts, not an earlier lstat: what is opened is what is read.
+test('readRegular with a limit refuses a larger file unread', async () => {
+  const dir = tmpDir('read-');
+  const sparse = (name, size) => {
+    fs.writeFileSync(path.join(dir, name), '');
+    fs.truncateSync(path.join(dir, name), size);
+    return path.join(dir, name);
+  };
+  assert.equal((await readRegular(sparse('at.bin', 1024), 1024)).length, 1024);
+  await assert.rejects(readRegular(sparse('over.bin', 1025), 1024), (e) => e.code === 'EFBIG');
+  await assert.rejects(readRegular(sparse('huge.bin', 4 * 1024 * 1024 * 1024), 1024), (e) => e.code === 'EFBIG');
+  assert.equal((await readRegular(path.join(dir, 'over.bin'))).length, 1025, 'no limit by default');
+});
+
+// All that changed is read into memory: past 50 MiB or 500 files in total
+// the rest is special, and `limit` says why.
+test('diffWorkdir: more than 50 MiB of changed files in total', async () => {
+  const from = source();
+  const { dir, snapshot } = await prepareWorkdir({ base: tmpDir('base-'), from, files: null });
+  const MiB = 1024 * 1024;
+  for (const name of ['a.bin', 'b.bin', 'c.bin', 'd.bin', 'e.bin']) {
+    fs.writeFileSync(path.join(dir, name), '');
+    fs.truncateSync(path.join(dir, name), 9 * MiB);
+  }
+  fs.truncateSync(path.join(dir, 'index.html'), 6 * MiB); // modified: 51 MiB
+  fs.writeFileSync(path.join(dir, 'z.txt'), 'small, but past the limit');
+  const diff = await diffWorkdir(dir, snapshot);
+  assert.deepEqual(diff.added, ['a.bin', 'b.bin', 'c.bin', 'd.bin', 'e.bin']);
+  assert.deepEqual(diff.modified, []);
+  assert.deepEqual(diff.special, ['index.html', 'z.txt']);
+  assert.match(diff.limit, /more than 50 MiB/);
+});
+
+test('diffWorkdir: more than 500 changed files', async () => {
+  const from = source();
+  const { dir, snapshot } = await prepareWorkdir({ base: tmpDir('base-'), from, files: null });
+  const name = (i) => `n${String(i).padStart(3, '0')}.txt`;
+  fs.writeFileSync(path.join(dir, 'index.html'), 'changed');
+  for (let i = 1; i < 500; i++) fs.writeFileSync(path.join(dir, name(i)), 'x');
+  const full = await diffWorkdir(dir, snapshot);
+  assert.equal(full.added.length + full.modified.length, 500);
+  assert.deepEqual([full.special, full.limit], [[], null], '500 is still fine');
+
+  fs.writeFileSync(path.join(dir, name(500)), 'x');
+  const over = await diffWorkdir(dir, snapshot);
+  assert.deepEqual([over.added.length, over.modified], [499, ['index.html']], 'in name order');
+  assert.deepEqual(over.special, [name(500)]);
+  assert.match(over.limit, /more than 500 changed files/);
 });
 
 test('applyChanges writes, creates and deletes files', async () => {

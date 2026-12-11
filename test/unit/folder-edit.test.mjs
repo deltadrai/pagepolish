@@ -236,6 +236,17 @@ test('creating a new file is refused', async (t) => {
   untouched(app);
 });
 
+test('an edit past the change limits is refused and says why', async (t) => {
+  const many = Array.from({ length: 501 }, (_, i) => ({ local: [`n${String(i).padStart(3, '0')}.html`, 'x'] }));
+  const { app, edits, dav } = await setup(t, { steps: [{ local: [PAGE, EDITED] }, ...many, say('## t1\nok')] });
+  edits.send(anna, PAGE);
+  const job = await finished(edits);
+  assert.equal(job.status, 'refused');
+  assert.match(job.message, /more than 500 changed files/);
+  assert.deepEqual(writes(app), []);
+  assert.equal(dav(PAGE), ORIGINAL);
+});
+
 test('a dotfile is refused', async (t) => {
   const { app, edits } = await setup(t, { steps: [{ local: [PAGE, EDITED] }, { local: ['.htaccess', 'x'] }, say('## t1\nok')] });
   edits.send(anna, PAGE);

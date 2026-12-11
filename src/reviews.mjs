@@ -13,7 +13,7 @@ import path from 'node:path';
 import { buildPrompt, parseReplies } from './agent/prompt.mjs';
 import { askReviewer, riskyPaths, textChanges } from './agent/review.mjs';
 import * as G from './git.mjs';
-import { applyChanges, diffWorkdir, newWorkdirName, readRegular } from './workdir.mjs';
+import { applyChanges, CHANGED_FILE_MAX, diffWorkdir, newWorkdirName, readRegular } from './workdir.mjs';
 
 export class ReviewError extends Error {
   constructor(status, message) {
@@ -27,6 +27,7 @@ const RULES_FILES = ['PAGEPOLISH.md', 'PAGES.md'];
 const SUMMARY_MAX = 8000;
 const now = () => new Date().toISOString();
 const clip = (s, n) => (s.length > n ? `${s.slice(0, n)}…` : s);
+const listed = (rels) => (rels.length > 5 ? `${rels.slice(0, 5).join(', ')}, …` : rels.join(', '));
 
 // The rounds of `review` whose committed changes carry warnings that a
 // visitor has not opened the preview past: `ack` is the round they opened it
@@ -302,12 +303,13 @@ export class Reviews {
       }
 
       const diff = await diffWorkdir(work, prepared.snapshot);
+      if (diff.limit) return await abandon('rejected', `The agent changed too much (${diff.limit}); the round was undone.`);
       const refused = [...diff.dotfiles, ...diff.special];
       if (refused.length) {
-        return await abandon('rejected', `The agent changed files it may not change (${refused.join(', ')}); the round was undone.`);
+        return await abandon('rejected', `The agent changed files it may not change (${listed(refused)}); the round was undone.`);
       }
       const after = new Map();
-      for (const rel of [...diff.modified, ...diff.added]) after.set(rel, await readRegular(path.join(work, rel)));
+      for (const rel of [...diff.modified, ...diff.added]) after.set(rel, await readRegular(path.join(work, rel), CHANGED_FILE_MAX));
       await this.agent.discard(work);
       work = null;
 

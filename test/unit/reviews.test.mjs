@@ -203,6 +203,19 @@ test('risky addition carries a warning', async (t) => {
   assert.deepEqual(v2.rounds[0].warnings, [`adds or changes scripts, frames or event handlers in ${SHEET}`, 'reviewer could not check this round']);
 });
 
+test('a round past the change limits is rejected and says why', async (t) => {
+  const many = Array.from({ length: 501 }, (_, i) => ({ local: [`many/n${String(i).padStart(3, '0')}.txt`, 'x'] }));
+  const { app, reviews, site } = await setup(t, { steps: [...many, say('## t1\nx\n## t2\ny')] });
+  const { id } = await reviews.sendSite(anna, 'sample');
+  const [round] = (await roundDone(reviews, id)).rounds;
+  assert.equal(round.status, 'rejected');
+  assert.match(round.error, /more than 500 changed files/);
+  assert.ok(round.error.length < 400, 'the paths beyond the limit are not all listed');
+  assert.equal(round.commit, null);
+  assert.equal(fs.existsSync(path.join(worktree(site, id), 'site', 'many')), false);
+  assert.equal(app.comments.openThreads('live~sample').length, 2);
+});
+
 test('discard reopens threads and deletes the branch', async (t) => {
   const { app, reviews, site } = await setup(t, { steps: [{ local: [SHEET, EDITED] }, say('## t1\nx\n## t2\ny')] });
   const { id } = await reviews.sendSite(anna, 'sample');
