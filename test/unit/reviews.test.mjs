@@ -149,6 +149,10 @@ test('second round from preview comments resumes the session', async (t) => {
   const loads = events.filter((e) => e.event === 'session/load');
   assert.equal(loads.length, 1);
   assert.equal(loads[0].sessionId, 'fake-session-1');
+  // Vibe keeps a resumed session's first cwd: every round of a review works in the same place.
+  const first = events.find((e) => e.event === 'session/new').cwd;
+  assert.equal(loads[0].cwd, first);
+  assert.equal(fs.existsSync(first), false, 'removed after each round all the same');
   const prompts = events.filter((e) => e.event === 'prompt');
   assert.match(prompts[1].text, /## Earlier rounds[\s\S]*Round 1:\n## t1\nErledigt\./);
   const p1 = commentsOf(app, id).p1;
@@ -240,8 +244,10 @@ test('send needs edit, an open thread and a known site', async (t) => {
   await assert.rejects(reviews.sendSite(anna, 'sample'), (e) => e.status === 409);
   assert.throws(() => reviews.publish(anna, id), (e) => e.status === 409, 'a round is running');
   await reviews.idle();
-  assert.equal(reviews.canSee(ben, reviews.get(id)), false);
-  assert.equal(reviews.canSee({ ...ben, id: 'anna' }, reviews.get(id)), true);
+  // Spec 6.2: view sees sites and previews.
+  assert.equal(reviews.canSee(ben, reviews.get(id)), true);
+  assert.equal(reviews.canSee({ id: 'zoe', roles: { view: false, comment: false, edit: false } }, reviews.get(id)), false);
+  assert.equal(reviews.canSee({ id: 'anna', roles: { view: false, comment: false, edit: false } }, reviews.get(id)), true);
 });
 
 test('without an agent user and without the unsafe flag the round fails', async (t) => {
@@ -399,7 +405,7 @@ test('HTTP: send, review, diff, preview, api/me, Annotate scope, publish', async
   const got = await call(app, lead, 'GET', `/_pagepolish/api/reviews/${id}`);
   assert.equal(got.status, 200);
   assert.equal((await got.json()).rounds[0].status, 'ready');
-  assert.equal((await call(app, viewer, 'GET', `/_pagepolish/api/reviews/${id}`)).status, 404, 'only the requester and editors see a review');
+  assert.equal((await call(app, viewer, 'GET', `/_pagepolish/api/reviews/${id}`)).status, 200, 'view sees previews (spec 6.2)');
   assert.equal((await call(app, lead, 'GET', '/_pagepolish/api/reviews/0123456789')).status, 404);
   const diff = await call(app, lead, 'GET', `/_pagepolish/api/reviews/${id}/diff`);
   assert.equal(diff.status, 200);
@@ -416,16 +422,22 @@ test('HTTP: send, review, diff, preview, api/me, Annotate scope, publish', async
   assert.equal((await call(app, lead, 'GET', `/_pagepolish/preview/${id}`)).headers.get('location'), `/_pagepolish/preview/${id}/`);
   assert.equal((await call(app, lead, 'GET', `/_pagepolish/preview/${id}/.git/config`)).status, 404);
   assert.equal((await call(app, lead, 'GET', `/_pagepolish/preview/${id}/nope.html`)).status, 404);
-  assert.equal((await call(app, viewer, 'GET', `/_pagepolish/preview/${id}${SHEET_URL}`)).status, 404);
+  assert.equal((await call(app, viewer, 'GET', `/_pagepolish/preview/${id}${SHEET_URL}`)).status, 200);
 
   const me = await (await call(app, lead, 'GET', `/_pagepolish/api/me?path=${encodeURIComponent(`/_pagepolish/preview/${id}${SHEET_URL}`)}`)).json();
   assert.deepEqual(me.context, { kind: 'preview', site: 'sample', scope: id, page: SHEET, live: `/sample${SHEET_URL}`, openThreads: 0 });
+  assert.equal(me.reviews[0].id, id, "a preview's own review comes first");
+  assert.equal(me.reviews[0].requester, 'Anna');
+  assert.equal(me.reviews[0].rounds[0].status, 'ready');
+  assert.equal(me.folderEdit, undefined);
+  const meLive = await (await call(app, lead, 'GET', `/_pagepolish/api/me?path=${encodeURIComponent(`/sample${SHEET_URL}`)}`)).json();
+  assert.deepEqual(meLive.reviews.map((r) => [r.id, r.phase]), [[id, 'ready']], 'the open reviews of the site');
   const meViewer = await (await call(app, viewer, 'GET', `/_pagepolish/api/me?path=${encodeURIComponent(`/_pagepolish/preview/${id}${SHEET_URL}`)}`)).json();
-  assert.equal(meViewer.context, null);
+  assert.equal(meViewer.context.scope, id);
 
   const scopeUrl = `/_pagepolish/api/v1/annotate/reviews/${id}/comments?page=${encodeURIComponent(SHEET)}`;
   assert.equal((await call(app, lead, 'GET', scopeUrl)).status, 200);
-  assert.equal((await call(app, viewer, 'GET', scopeUrl)).status, 404);
+  assert.equal((await call(app, viewer, 'GET', scopeUrl)).status, 200, 'and comments on them');
 
   assert.equal((await call(app, viewer, 'POST', `/_pagepolish/api/reviews/${id}/publish`)).status, 403);
   assert.equal((await call(app, lead, 'POST', `/_pagepolish/api/reviews/${id}/send`)).status, 409, 'no open preview thread');
@@ -436,5 +448,9 @@ test('HTTP: send, review, diff, preview, api/me, Annotate scope, publish', async
   const closed = await call(app, lead, 'GET', `/_pagepolish/preview/${id}${SHEET_URL}`);
   assert.equal(closed.status, 302);
   assert.equal(closed.headers.get('location'), `/sample${SHEET_URL}`);
+  // The bar on the preview learns that it was published.
+  const after = await (await call(app, lead, 'GET', `/_pagepolish/api/me?path=${encodeURIComponent(`/_pagepolish/preview/${id}${SHEET_URL}`)}`)).json();
+  assert.equal(after.reviews[0].status, 'accepted');
+  assert.deepEqual((await (await call(app, lead, 'GET', `/_pagepolish/api/me?path=${encodeURIComponent(`/sample${SHEET_URL}`)}`)).json()).reviews, []);
   assert.equal((await call(app, lead, 'POST', `/_pagepolish/api/reviews/${id}/discard`)).status, 409);
 });

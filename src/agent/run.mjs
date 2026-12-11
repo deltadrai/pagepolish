@@ -16,7 +16,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { Writable } from 'node:stream';
-import { prepareWorkdir } from '../workdir.mjs';
+import { prepareWorkdir, readRegular } from '../workdir.mjs';
 import { AcpConnection, methodNotFound, RpcError } from './acp.mjs';
 import { decidePermission, rejectPermission } from './policy.mjs';
 
@@ -30,6 +30,43 @@ const TRANSCRIPT_MAX = 64 * 1024 * 1024;
 const TRANSCRIPT_LINE_MAX = 1024 * 1024;
 const TEXT_MAX = 1024 * 1024;
 const RUN_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const TOOL_CALLS_MAX = 10000;
+
+// `update`'s fields that are set, over `base`: an ACP ToolCallUpdate leaves
+// out (or nulls) what did not change.
+function overlay(base, update) {
+  const out = { ...base };
+  for (const [key, value] of Object.entries(update ?? {})) {
+    if (value !== null && value !== undefined && key !== 'sessionUpdate') out[key] = value;
+  }
+  return out;
+}
+
+// The tool calls an agent announced (session/update tool_call and
+// tool_call_update), per session and id, so a permission request that names
+// only the id (as Vibe's does) is judged by what the agent said it would do.
+// An id never announced keeps only the request's own fields, so without a
+// kind it is rejected.
+function toolCallLog() {
+  const calls = new Map();
+  return {
+    note(sessionId, update) {
+      if (update?.sessionUpdate !== 'tool_call' && update?.sessionUpdate !== 'tool_call_update') return;
+      if (typeof update.toolCallId !== 'string') return;
+      const key = `${sessionId}\n${update.toolCallId}`;
+      const known = calls.get(key);
+      calls.delete(key);
+      calls.set(key, overlay(known, update));
+      if (calls.size > TOOL_CALLS_MAX) calls.delete(calls.keys().next().value);
+    },
+    complete(params) {
+      const asked = params?.toolCall;
+      if (!asked || typeof asked !== 'object') return params;
+      const known = typeof asked.toolCallId === 'string' ? calls.get(`${params.sessionId}\n${asked.toolCallId}`) : undefined;
+      return { ...params, toolCall: overlay(known, asked) };
+    },
+  };
+}
 
 const within = (promise, ms) => new Promise((resolve) => {
   const timer = setTimeout(resolve, ms);
@@ -39,11 +76,11 @@ const within = (promise, ms) => new Promise((resolve) => {
   });
 });
 
-function agentEnv(names, home) {
+function agentEnv(names, home, overrides) {
   const env = {};
   for (const name of [...PASSED_ENV, ...names]) if (process.env[name] !== undefined) env[name] = process.env[name];
   env.HOME = home;
-  return env;
+  return { ...env, ...overrides };
 }
 
 // A file that takes whole writes up to `max` bytes, then `note` once.
@@ -142,7 +179,7 @@ export async function sweepUser(uid, { list = listProcesses, kill = killPid, wai
 // 'none' rejects every tool call. `processes` is for tests: { separate, sweep }
 // override whether the round counts as run under another uid and the sweep
 // that follows it.
-export async function runAgent({ agent, workdir, prompt, sessionId = null, runDir, home, uid = null, gid = null, graceSeconds = 30, tools = 'policy', command = agent.command, processes = {} }) {
+export async function runAgent({ agent, workdir, prompt, sessionId = null, runDir, home, uid = null, gid = null, graceSeconds = 30, tools = 'policy', command = agent.command, processes = {}, envOverrides = {} }) {
   if (tools !== 'policy' && tools !== 'none') throw new Error(`unknown tools mode: ${JSON.stringify(tools)}`);
   const { separate = uid !== null && uid !== process.getuid(), sweep = sweepUser } = processes;
   const startedAt = new Date().toISOString();
@@ -186,7 +223,7 @@ export async function runAgent({ agent, workdir, prompt, sessionId = null, runDi
     try {
       child = spawn('/bin/sh', ['-c', 'umask 0007 && exec "$0" "$@"', ...command], {
         cwd: workdir,
-        env: agentEnv(agent.env, home),
+        env: agentEnv(agent.env, home, envOverrides),
         stdio: ['pipe', 'pipe', 'pipe'],
         detached: true,
         ...(uid !== null && { uid }),
@@ -236,14 +273,19 @@ export async function runAgent({ agent, workdir, prompt, sessionId = null, runDi
 
     let current = null;
     let collecting = false;
+    const toolCalls = toolCallLog();
     const conn = new AcpConnection(child.stdout, toAgent, {
       log: note,
       onRequest: async (method, params) => {
-        if (method === 'session/request_permission') return tools === 'none' ? rejectPermission(params) : decidePermission(params, workdir);
+        if (method === 'session/request_permission') {
+          return tools === 'none' ? rejectPermission(params) : decidePermission(toolCalls.complete(params), workdir);
+        }
         throw methodNotFound(method);
       },
       onNotification: (method, params) => {
-        if (method !== 'session/update' || !collecting || params?.sessionId !== current) return;
+        if (method !== 'session/update') return;
+        if (typeof params?.sessionId === 'string') toolCalls.note(params.sessionId, params.update);
+        if (!collecting || params?.sessionId !== current) return;
         const { update } = params;
         if (update?.sessionUpdate !== 'agent_message_chunk' || update.content?.type !== 'text' || typeof update.content.text !== 'string') return;
         if (result.text.length < TEXT_MAX) result.text = (result.text + update.content.text).slice(0, TEXT_MAX);
@@ -368,7 +410,37 @@ function ensureDir(dir, mode) {
   fs.chmodSync(dir, mode);
 }
 
-export function makeAgentRunner({ settings, ids, unsafeSameUser, home, workBase, runsDir, log = (m) => console.error(`[pagepolish] ${m}`) }) {
+// The files a fresh home starts with, copied from the shared home: the
+// agent's own configuration, nothing it wrote while working (sessions, notes).
+const HOME_SEED = ['.vibe/config.toml'];
+
+// A copy of the regular file `rel` below `from` into `to`, through real
+// directories only (a symlinked directory the agent made is not followed).
+// False when there is no such file.
+async function seedFile(from, to, rel) {
+  const segments = rel.split('/');
+  for (let i = 1; i < segments.length; i++) {
+    const stat = await fs.promises.lstat(path.join(from, ...segments.slice(0, i))).catch(() => null);
+    if (!stat?.isDirectory()) return false;
+  }
+  let data;
+  try {
+    data = await readRegular(path.join(from, ...segments));
+  } catch {
+    return false;
+  }
+  for (let i = 1; i < segments.length; i++) {
+    const dir = path.join(to, ...segments.slice(0, i));
+    await fs.promises.mkdir(dir, { recursive: true });
+    await fs.promises.chmod(dir, 0o2770);
+  }
+  const target = path.join(to, ...segments);
+  await fs.promises.writeFile(target, data, { flag: 'wx', mode: 0o660 });
+  await fs.promises.chmod(target, 0o660);
+  return true;
+}
+
+export function makeAgentRunner({ settings, ids, unsafeSameUser, home, workBase, runsDir, homeSeed = HOME_SEED, log = (m) => console.error(`[pagepolish] ${m}`) }) {
   const ready = Boolean(ids) || Boolean(unsafeSameUser);
   // The agent's group may pass through to the workdir it is given (2770, an
   // unguessable name) but not list the others.
@@ -386,7 +458,15 @@ export function makeAgentRunner({ settings, ids, unsafeSameUser, home, workBase,
   const section = new AsyncLocalStorage();
   let queue = Promise.resolve();
   const outside = (what) => (section.getStore()?.open ? null : Promise.reject(new Error(`${what} must be called inside exclusive()`)));
-  return {
+  // chmod -R u+rwX on `dir`, run as the agent's user when it has one. Its
+  // complaints about entries it does not own (the server's) do not matter:
+  // the removal that follows tells.
+  const unlock = (dir) => new Promise((resolve) => {
+    execFile('chmod', ['-R', 'u+rwX', '--', dir], {
+      timeout: 30000, env: { PATH: process.env.PATH ?? '/usr/bin:/bin' }, cwd: '/', ...(ids && { uid: ids.uid, gid: ids.gid }),
+    }, () => resolve());
+  });
+  const runner = {
     ready,
     reason: ready ? null : 'agent user not available',
     exclusive(fn) {
@@ -402,30 +482,53 @@ export function makeAgentRunner({ settings, ids, unsafeSameUser, home, workBase,
       queue = job.catch(() => {});
       return job;
     },
-    prepare({ from, files }) {
-      return outside('prepare') ?? prepareWorkdir({ base: workBase, from, files });
+    prepare({ from, files, name = null }) {
+      return outside('prepare') ?? prepareWorkdir({ base: workBase, from, files, name });
     },
-    // `command` and `timeLimit` replace [agent]'s for this run (the reviewer's).
-    run({ workdir, prompt, sessionId = null, runName, tools = 'policy', command = null, timeLimit = null }) {
+    // `command` and `timeLimit` replace [agent]'s for this run (the
+    // reviewer's). `freshHome` runs it with a new home seeded only with the
+    // agent's configuration and removed afterwards, so nothing an earlier
+    // round left in the shared home can steer it (the reviewer); editor
+    // rounds keep the shared home, where their sessions live.
+    async run({ workdir, prompt, sessionId = null, runName, tools = 'policy', command = null, timeLimit = null, freshHome = false }) {
       const refused = outside('run');
       if (refused) return refused;
-      if (!ready) return Promise.reject(new Error('agent user not available'));
-      if (typeof runName !== 'string' || !RUN_NAME.test(runName)) return Promise.reject(new Error(`invalid run name: ${JSON.stringify(runName)}`));
+      if (!ready) throw new Error('agent user not available');
+      if (typeof runName !== 'string' || !RUN_NAME.test(runName)) throw new Error(`invalid run name: ${JSON.stringify(runName)}`);
       if (!ids) log('UNSAFE: the agent runs as the server\'s own user (PAGEPOLISH_UNSAFE_SAME_USER); it can read the server\'s files and secrets');
       const agent = { ...settings(), ...(command && { command }), ...(timeLimit && { timeLimit }) };
-      return runAgent({
-        agent, workdir, prompt, sessionId, runDir: path.join(runsDir, runName), home, uid: ids?.uid ?? null, gid: ids?.gid ?? null, tools,
-      });
+      const options = { agent, workdir, prompt, sessionId, runDir: path.join(runsDir, runName), home, uid: ids?.uid ?? null, gid: ids?.gid ?? null, tools };
+      if (!freshHome) return runAgent(options);
+      const own = await fs.promises.mkdtemp(path.join(workBase, 'h-'));
+      try {
+        await fs.promises.chmod(own, 0o2770);
+        for (const rel of homeSeed) await seedFile(home, own, rel);
+        // A VIBE_HOME passed through [agent].env would lead back to the shared home.
+        const envOverrides = agent.env.includes('VIBE_HOME') ? { VIBE_HOME: path.join(own, '.vibe') } : {};
+        return await runAgent({ ...options, home: own, envOverrides });
+      } finally {
+        await runner.discard(own);
+      }
     },
-    // Best-effort removal of a workdir made by prepare; never throws.
+    // Best-effort removal of a workdir (or fresh home) made here; never
+    // throws. What the agent made read-only (Vibe unpacks its plugins so) is
+    // made writable first, as the agent's user, who owns it.
     async discard(dir) {
       const rel = path.relative(path.resolve(workBase), path.resolve(String(dir)));
       if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return;
+      const remove = () => fs.promises.rm(dir, { recursive: true, force: true });
       try {
-        await fs.promises.rm(dir, { recursive: true, force: true });
+        await remove();
       } catch (err) {
-        log(`cannot remove the workdir ${dir}: ${err.message}`);
+        if (err.code !== 'EACCES' && err.code !== 'EPERM') return log(`cannot remove the workdir ${dir}: ${err.message}`);
+        await unlock(dir);
+        try {
+          await remove();
+        } catch (again) {
+          log(`cannot remove the workdir ${dir}: ${again.message}`);
+        }
       }
     },
   };
+  return runner;
 }

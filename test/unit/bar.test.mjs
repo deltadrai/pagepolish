@@ -42,6 +42,7 @@ test('api/me: who is signed in and where the page discussion lives', async (t) =
     user: { id: 'lead', name: 'Lead', roles: { view: true, comment: true, edit: true } },
     token: lead.token,
     context: { kind: 'site', site: 'sample', scope: 'live~sample', page: '001 beispiel-blatt-ü×.html', live: SHEET, openThreads: 0 },
+    reviews: [],
   });
 
   const index = await (await me(lead, '/sample/')).json();

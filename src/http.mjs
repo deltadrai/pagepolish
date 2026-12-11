@@ -5,7 +5,8 @@
 //   /_pagepolish/bar.js           the bar, on every page (401 without a session)
 //   /_pagepolish/annotate.js      the vendored Annotate client (same)
 //   /_pagepolish/api/…            JSON API (401 without a session)
-//   /_pagepolish/api/me?path=…    the user and the discussion of that page
+//   /_pagepolish/api/me?path=…    the user, the discussion of that page and its
+//                                 reviews or last folder edit
 //   /_pagepolish/api/v1/annotate/reviews/<scope>/…   Annotate's comment sync
 //   /_pagepolish/api/sites/<site>/send          POST: send the open threads
 //   /_pagepolish/api/reviews/<id>[/diff]        a review, its diff
@@ -267,13 +268,44 @@ export function createHandler(ctx) {
     return { context: { kind: 'folder', site: null, scope: 'folder', page: pageOf(segments), live } };
   }
 
+  // The reviews the bar shows on a site or preview page: the preview's own
+  // review first (whatever its status, so the bar sees it published or
+  // discarded), then the site's other open ones.
+  function reviewsFor(user, context) {
+    const { reviews } = ctx;
+    if (!reviews) return [];
+    const own = context.kind === 'preview' ? [reviews.view(reviews.get(context.scope))] : [];
+    const open = reviews.openFor(context.site).filter((v) => v.id !== context.scope && canSeeReview(user, v.id));
+    return [...own, ...open];
+  }
+
+  // The last agent edit of a folder page; null for none, or for a file that
+  // cannot have one (not a page).
+  function folderEditOf(page) {
+    try {
+      return ctx.folderEdits?.status(page) ?? null;
+    } catch (error) {
+      if (error instanceof FolderEditError) return null;
+      throw error;
+    }
+  }
+
   // GET /_pagepolish/api/me?path=<pathname>: what the bar needs. The bearer
-  // token is not required here; this is how the bar gets it.
+  // token is not required here; this is how the bar gets it. Site and
+  // preview pages get `reviews`, folder pages `folderEdit` (the page's last
+  // agent edit, or null).
   function me(res, user, url) {
     const { status, context } = pageContext(url.searchParams.get('path'), user);
     if (status) return json(res, status, { error: status === 400 ? 'Bad path' : 'Not found' });
-    if (context) context.openThreads = user.roles.edit ? ctx.comments.openThreads(context.scope).length : 0;
-    json(res, 200, { user: { id: user.id, name: user.name, roles: user.roles }, token: user.token, context });
+    const body = { user: { id: user.id, name: user.name, roles: user.roles }, token: user.token, context };
+    if (context) {
+      // What Send to agent would send: a site's threads on all its pages, a folder page's own.
+      const open = user.roles.edit ? ctx.comments.openThreads(context.scope) : [];
+      context.openThreads = (context.kind === 'folder' ? open.filter((t) => t.page === context.page) : open).length;
+      if (context.kind === 'folder') body.folderEdit = folderEditOf(context.page);
+      else body.reviews = reviewsFor(user, context);
+    }
+    json(res, 200, body);
   }
 
   // /_pagepolish/api/v1/annotate/reviews/<scope>/<sub…>

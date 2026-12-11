@@ -401,6 +401,22 @@ test('HTTP: send and status', async (t) => {
   assert.equal((await status(viewer, '../x.html')).status, 400);
   // The folder serves the edit at once.
   assert.match(await (await lead.b.request(PAGE_URL)).text(), /Zweitens/);
+  // api/me carries the page's last job for the bar.
+  const me = await (await call(app, lead, 'GET', `/_pagepolish/api/me?path=${encodeURIComponent(PAGE_URL)}`)).json();
+  assert.equal(me.context.kind, 'folder');
+  assert.equal(me.folderEdit.status, 'done');
+  assert.deepEqual(me.folderEdit.backups, { [PAGE]: BACKUP });
+  assert.equal(me.reviews, undefined);
+  const other = await (await call(app, lead, 'GET', `/_pagepolish/api/me?path=${encodeURIComponent('/angebot.html')}`)).json();
+  assert.equal(other.folderEdit, null);
+  // A folder page counts its own open threads, which are what Send to agent sends.
+  thread(app, 'c-other', 'Hier auch?', 'angebot.html');
+  assert.equal((await (await call(app, lead, 'GET', `/_pagepolish/api/me?path=${encodeURIComponent('/angebot.html')}`)).json()).context.openThreads, 1);
+  assert.equal(me.context.openThreads, 0);
+  assert.equal((await (await call(app, lead, 'GET', `/_pagepolish/api/me?path=${encodeURIComponent(PAGE_URL)}`)).json()).context.openThreads, 0);
+  const css = await call(app, lead, 'GET', `/_pagepolish/api/me?path=${encodeURIComponent('/team%20x/style.css')}`);
+  assert.equal(css.status, 200);
+  assert.equal((await css.json()).folderEdit, null, 'not a page');
 });
 
 test('HTTP: without a folder the routes are 404', async (t) => {

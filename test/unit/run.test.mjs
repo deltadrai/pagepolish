@@ -91,6 +91,26 @@ test('runAgent tool-less: every permission request is rejected, even inside the 
   ]);
 });
 
+test('runAgent: a permission request naming only an announced tool call is judged by what was announced', async () => {
+  const { base, workdir, home, runDir } = setup();
+  const { agent, events } = fake([
+    // (a) as Vibe does it: the details came in the tool_call update
+    { permission: { kind: 'edit', path: path.join(workdir, 'index.html'), announceOnly: true } },
+    // (b) announced outside the workdir
+    { permission: { kind: 'edit', path: path.join(base, 'outside.html'), announceOnly: true } },
+    // (c) never announced, no details
+    { permission: { kind: 'edit', path: path.join(workdir, 'index.html'), announceOnly: true, silent: true } },
+    // (d) a tool_call_update moves it outside before the request
+    { permission: { kind: 'edit', path: path.join(workdir, 'index.html'), announceOnly: true, moveTo: path.join(base, 'outside.html') } },
+    // the request's own details still count, and win over the announcement
+    { permission: { kind: 'read', path: path.join(workdir, 'index.html'), silent: true } },
+    { say: 'ok' },
+  ]);
+  const result = await runAgent({ agent, workdir, prompt: 'x', sessionId: null, runDir, home, uid: null, gid: null });
+  assert.equal(result.error, null);
+  assert.deepEqual(events().filter((e) => e.event === 'permission').map((p) => p.outcome.optionId), ['allow', 'reject', 'reject', 'reject', 'allow']);
+});
+
 test('runAgent: a command given for the run replaces agent.command', async () => {
   const { workdir, home, runDir } = setup();
   const { agent } = fake([{ say: 'ok' }]);
@@ -317,6 +337,62 @@ test('AgentRunner: one exclusive section at a time; prepare, run, discard; warns
   await r.exclusive(() => assert.rejects(r.run({ workdir: from, prompt: 'x', sessionId: null, runName: '../escape' }), /run name/));
   await r.discard(from);
   assert.equal(fs.existsSync(from), true, 'only workdirs are removed');
+});
+
+test('AgentRunner: a run with a fresh home sees only the seeded files, never the shared home', async (t) => {
+  const { agent } = fake([{ probe: 'env' }, { say: '\n' }, { probe: 'home:.vibe/config.toml' }, { say: '\n' }, { probe: 'home:.vibe/sessions/old.json' }]);
+  const { r, data } = runner(t, { agent });
+  const shared = path.join(data, 'work', 'agent-home');
+  fs.mkdirSync(path.join(shared, '.vibe', 'sessions'), { recursive: true });
+  fs.writeFileSync(path.join(shared, '.vibe', 'config.toml'), 'active_model = "x"\n');
+  fs.writeFileSync(path.join(shared, '.vibe', 'sessions', 'old.json'), 'written by the editor');
+  agent.env.push('VIBE_HOME');
+  process.env.VIBE_HOME = path.join(shared, '.vibe');
+  const runs = path.join(data, 'work', 'runs');
+  let during;
+  try {
+    const result = await r.exclusive(async () => {
+      const { dir } = await r.prepare({ from: null, files: [] });
+      const out = await r.run({ workdir: dir, prompt: 'x', sessionId: null, runName: 'review-1', freshHome: true });
+      await r.discard(dir);
+      during = fs.readdirSync(runs);
+      return out;
+    });
+    assert.equal(result.error, null);
+    const env = JSON.parse(/^probe env: (.*)$/m.exec(result.text)[1]);
+    assert.notEqual(env.HOME, shared);
+    assert.equal(path.dirname(env.HOME), runs, 'next to the workdirs');
+    assert.equal(env.VIBE_HOME, path.join(env.HOME, '.vibe'), 'VIBE_HOME does not point at the shared home');
+    assert.match(result.text, /probe home:\.vibe\/config\.toml: ok active_model = "x"/);
+    assert.match(result.text, /probe home:\.vibe\/sessions\/old\.json: error ENOENT/);
+    assert.deepEqual(during, [], 'the fresh home is gone after the run');
+    assert.equal(fs.existsSync(path.join(shared, '.vibe', 'sessions', 'old.json')), true);
+  } finally {
+    delete process.env.VIBE_HOME;
+  }
+
+  // Without freshHome the shared home is used, as editor rounds need it.
+  const { agent: plain } = fake([{ probe: 'env' }]);
+  const { r: r2, data: data2 } = runner(t, { agent: plain });
+  const result = await r2.exclusive(async () => {
+    const { dir } = await r2.prepare({ from: null, files: [] });
+    return r2.run({ workdir: dir, prompt: 'x', sessionId: null, runName: 'round-1' });
+  });
+  assert.equal(JSON.parse(result.text.slice('probe env: '.length)).HOME, path.join(data2, 'work', 'agent-home'));
+});
+
+test('AgentRunner: discard removes what the agent made read-only (Vibe unpacks plugins so)', async (t) => {
+  const { agent } = fake([{ say: 'ok' }]);
+  const { r, logs, data } = runner(t, { agent });
+  const dir = await r.exclusive(async () => (await r.prepare({ from: null, files: [] })).dir);
+  const locked = path.join(dir, '.vibe', 'plugins', 'pkg');
+  fs.mkdirSync(locked, { recursive: true });
+  fs.writeFileSync(path.join(locked, 'a.py'), 'x');
+  fs.chmodSync(locked, 0o555);
+  fs.chmodSync(path.dirname(locked), 0o555);
+  await r.discard(dir);
+  assert.equal(fs.existsSync(dir), false, logs.join('\n'));
+  assert.deepEqual(fs.readdirSync(path.join(data, 'work', 'runs')), []);
 });
 
 test('AgentRunner with an agent user does not warn', async (t) => {

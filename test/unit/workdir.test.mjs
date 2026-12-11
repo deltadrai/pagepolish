@@ -4,7 +4,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
-import { applyChanges, diffWorkdir, isRisky, prepareWorkdir, readRegular } from '../../src/workdir.mjs';
+import { applyChanges, diffWorkdir, isRisky, newWorkdirName, prepareWorkdir, readRegular } from '../../src/workdir.mjs';
 import { readTree, tmpDir } from '../helpers.mjs';
 
 const sha1 = (text) => crypto.createHash('sha1').update(text).digest('hex');
@@ -62,6 +62,24 @@ test('prepareWorkdir with a file list copies only those', async () => {
   assert.deepEqual(tree(dir), { 'team x/plan ü.html': '<p>plan</p>', 'img/logo.svg': '<svg/>' });
   assert.deepEqual([...snapshot.keys()].sort(), ['img/logo.svg', 'team x/plan ü.html']);
   assert.equal(mode(path.join(dir, 'team x')), 0o2770);
+});
+
+test('prepareWorkdir with a name: the same path every time, nothing left from before', async () => {
+  const from = tmpDir('site-');
+  fs.writeFileSync(path.join(from, 'index.html'), 'x');
+  const base = tmpDir('work-');
+  const name = newWorkdirName();
+  assert.match(name, /^w-[A-Za-z0-9_-]{24}$/);
+  const { dir } = await prepareWorkdir({ base, from, name });
+  assert.equal(dir, path.join(base, name));
+  assert.equal(fs.statSync(dir).mode & 0o7777, 0o2770);
+  fs.writeFileSync(path.join(dir, 'left-over.html'), 'y');
+  const again = await prepareWorkdir({ base, from, name });
+  assert.equal(again.dir, dir);
+  assert.deepEqual(fs.readdirSync(dir), ['index.html']);
+  for (const bad of ['../w-aaaaaaaaaaaaaaaaaaaaaa', 'w-short', 'x-aaaaaaaaaaaaaaaaaaaaaa', 'w-aaaaaaaaaaaaaaaa/b']) {
+    await assert.rejects(prepareWorkdir({ base, from, name: bad }), /invalid workdir name/);
+  }
 });
 
 test('prepareWorkdir refuses list entries that leave the folder, are dotfiles, links or missing', async () => {

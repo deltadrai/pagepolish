@@ -7,7 +7,12 @@
 // FAKE_ACP_LOG     file that gets one JSON line per event.
 //
 // Steps, run in order for each prompt, which then ends with stopReason end_turn:
-//   { permission: { kind, path } }  ask the client; logs the outcome
+//   { permission: { kind, path } }  announce the tool call, ask the client
+//                                   with all its details; logs the outcome.
+//                                   announceOnly: ask with the toolCallId only,
+//                                   as Vibe does; moveTo: a tool_call_update
+//                                   changes the location before asking;
+//                                   silent: never announce it
 //   { read: path }                  send fs/read_text_file; logs the outcome
 //   { write: [path, content] }      send fs/write_text_file; logs the outcome
 //                                   (pagepolish answers both with -32601)
@@ -15,7 +20,8 @@
 //   { say: text }                   agent_message_chunk
 //   { sleep: ms }                   a session/cancel ends it; the prompt then
 //                                   returns stopReason cancelled
-//   { probe: 'env' | 'file:<abs path>' }  try to read, say the result
+//   { probe: 'env' | 'file:<abs path>' | 'home:<rel path>' }  try to read
+//                                   (home: below $HOME), say the result
 //   { exit: code }                  die at once
 import fs from 'node:fs';
 import path from 'node:path';
@@ -57,12 +63,16 @@ async function runStep(sessionId, step) {
   } else if (step.sleep !== undefined) {
     await sleep(step.sleep);
   } else if (step.permission) {
-    const { kind, path: p } = step.permission;
+    const { kind, path: p, announceOnly, moveTo, silent } = step.permission;
     const toolCall = { toolCallId: `call-${nextId}`, kind, title: `${kind} ${p ?? ''}`.trim(), status: 'pending' };
     if (p) toolCall.locations = [{ path: p }];
     // Real agents announce the tool call before asking about it.
-    send({ method: 'session/update', params: { sessionId, update: { sessionUpdate: 'tool_call', ...toolCall } } });
-    const reply = await ask('session/request_permission', { sessionId, toolCall, options: OPTIONS });
+    if (!silent) send({ method: 'session/update', params: { sessionId, update: { sessionUpdate: 'tool_call', ...toolCall } } });
+    if (moveTo) {
+      send({ method: 'session/update', params: { sessionId, update: { sessionUpdate: 'tool_call_update', toolCallId: toolCall.toolCallId, locations: [{ path: moveTo }] } } });
+    }
+    const asked = announceOnly ? { toolCallId: toolCall.toolCallId } : toolCall;
+    const reply = await ask('session/request_permission', { sessionId, toolCall: asked, options: OPTIONS });
     log({ event: 'permission', kind, path: p ?? null, outcome: reply.result?.outcome ?? null, error: reply.error ?? null });
   } else if (step.read !== undefined) {
     const reply = await ask('fs/read_text_file', { sessionId, path: step.read });
@@ -86,7 +96,8 @@ async function runStep(sessionId, step) {
       result = JSON.stringify(process.env);
     } else {
       try {
-        result = `ok ${fs.readFileSync(step.probe.replace(/^file:/, ''), 'utf8')}`;
+        const file = step.probe.startsWith('home:') ? path.join(process.env.HOME, step.probe.slice(5)) : step.probe.replace(/^file:/, '');
+        result = `ok ${fs.readFileSync(file, 'utf8')}`;
       } catch (err) {
         result = `error ${err.code}`;
       }

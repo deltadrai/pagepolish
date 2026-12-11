@@ -56,14 +56,31 @@ async function checkListed(from, rel) {
   return rel;
 }
 
+const WORKDIR_NAME = /^w-[A-Za-z0-9_-]{16,64}$/;
+
+// A name for a workdir that has to be the same in every round of a review
+// (an agent may keep a resumed session's first directory); unguessable like
+// mkdtemp's.
+export const newWorkdirName = () => `w-${crypto.randomBytes(18).toString('base64url')}`;
+
 // Copies `from` (all files except dotfiles, or only `files`) into a new
-// directory under `base`. Returns it and the sha1 of every copied file.
-export async function prepareWorkdir({ base, from, files }) {
+// directory under `base`, called `name` if given (anything left there is
+// removed first), else a fresh random one. Returns it and the sha1 of every
+// copied file.
+export async function prepareWorkdir({ base, from, files, name = null }) {
+  if (name !== null && !WORKDIR_NAME.test(name)) throw new Error(`invalid workdir name: ${JSON.stringify(name)}`);
   const list = files === null || files === undefined
     ? await siteFiles(from)
     : await Promise.all(files.map((rel) => checkListed(from, rel)));
   await fs.mkdir(base, { recursive: true });
-  const dir = await fs.mkdtemp(path.join(base, 'w-'));
+  let dir;
+  if (name === null) {
+    dir = await fs.mkdtemp(path.join(base, 'w-'));
+  } else {
+    dir = path.join(base, name);
+    await fs.rm(dir, { recursive: true, force: true });
+    await fs.mkdir(dir);
+  }
   await fs.chmod(dir, DIR_MODE);
   const snapshot = new Map();
   try {

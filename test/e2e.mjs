@@ -1,13 +1,17 @@
 // End-to-end test: the real server (server.mjs) with a fake identity provider,
 // git sites from bare repositories served over HTTP, a state repository, a
-// fake WebDAV folder, and two colleagues in Playwright browser contexts:
-// anna (pages-write: edit) and ben (pages: comment).
+// fake WebDAV folder, the real Mistral Vibe agent (vibe-acp) against a
+// scripted model (fake-llm.mjs), and two colleagues in Playwright browser
+// contexts: anna (pages-write: edit) and ben (pages: comment).
 //
-//   npm run e2e        (once before: npx playwright install chromium)
+//   VIBE_ACP_BIN=$(command -v vibe-acp) npm run e2e
+//                      (once before: npx playwright install chromium)
+//
+// Without VIBE_ACP_BIN the agent checks are skipped (a "skip" line says so).
 //
 // Prints "ok <name>" or "not ok <name>" per check and exits non-zero on any
 // failure. Child processes and temporary directories are removed either way.
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
@@ -21,7 +25,10 @@ const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'
 const SHEET = '001 beispiel-blatt-ü×.html';
 const SHEET_URL = `/sample/${encodeURIComponent(SHEET)}`;
 const FOLDER_URL = '/angebot.html';
-const DEADLINE = Date.now() + 170_000;
+const PLAN_URL = '/team%20x/plan%20%C3%BC.html';
+const NOTE_URL = '/team%20x/notiz.html';
+const VIBE = process.env.VIBE_ACP_BIN || '';
+const DEADLINE = Date.now() + (VIBE ? 480_000 : 170_000);
 
 let failures = 0;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -50,6 +57,13 @@ async function freePort() {
 
 // ---- the world around the server ----------------------------------------
 const T = tmpDir('pagepolish-e2e-');
+// Vibe unpacks its plugins read-only into the agent's home: make all of it
+// removable before tmpDir's own exit handler removes it.
+process.prependListener('exit', () => {
+  try {
+    execFileSync('chmod', ['-R', 'u+rwX', T], { stdio: 'ignore' });
+  } catch { /* the removal reports what is left */ }
+});
 const origins = path.join(T, 'origin');
 fs.mkdirSync(origins);
 bareRepo('sample', readTree(FIXTURE), { branch: 'master', root: origins });
@@ -60,7 +74,11 @@ const davRoot = path.join(T, 'dav');
 fs.mkdirSync(path.join(davRoot, 'team x'), { recursive: true });
 fs.writeFileSync(path.join(davRoot, 'angebot.html'),
   '<!doctype html><html><head><meta charset="utf-8"><title>Angebot</title></head><body><h1>Angebot für die Werkstatt</h1><p>Preis auf Anfrage.</p></body></html>\n');
-fs.writeFileSync(path.join(davRoot, 'team x', 'plan ü.html'), '<!doctype html><html><body><h1>Plan</h1></body></html>\n');
+const PLAN = '<!doctype html><html><body><h1>Plan</h1></body></html>\n';
+fs.writeFileSync(path.join(davRoot, 'team x', 'plan ü.html'), PLAN);
+const NOTE = '<!doctype html><html><body><h1>Notiz</h1></body></html>\n';
+fs.writeFileSync(path.join(davRoot, 'team x', 'notiz.html'), NOTE);
+const ANGEBOT = fs.readFileSync(path.join(davRoot, 'angebot.html'), 'utf8');
 const dav = await startFakeWebdav({ root: davRoot });
 
 const oidc = await startFakeOidc();
@@ -85,8 +103,33 @@ git = "${git.url}/sample.git"
 [[site]]
 name = "demo"
 git = "${git.url}/demo.git"
-`,
+${VIBE ? `
+[agent]
+command = ["${VIBE}"]
+env = []
+time_limit = 120
+` : ''}`,
 }, { root: origins });
+
+// ---- the agent: real vibe-acp, scripted model ------------------------------
+// Vibe reads $HOME/.vibe/config.toml; the agent's HOME is the server's agent
+// home. The reference config, with the scripted model as its only model.
+const llmLog = path.join(T, 'llm.log');
+let llm = null;
+if (VIBE) {
+  const llmPort = await freePort();
+  const vibeDir = path.join(T, 'data', 'work', 'agent-home', '.vibe');
+  fs.mkdirSync(vibeDir, { recursive: true });
+  fs.writeFileSync(path.join(vibeDir, 'config.toml'),
+    fs.readFileSync(path.join(repoRoot, 'agents', 'vibe', 'config.toml'), 'utf8')
+      .replace(/^active_model = .*$/m, 'active_model = "fake"\nenable_model_catalog = false\nenable_builtin_models = false') +
+    `\n[[providers]]\nname = "fake"\napi_base = "http://127.0.0.1:${llmPort}/v1"\napi_key_env_var = ""\n\n` +
+    '[[models]]\nname = "fake-model"\nprovider = "fake"\nalias = "fake"\ninput_price = 0\noutput_price = 0\n');
+  fs.writeFileSync(llmLog, '');
+  llm = spawn(process.execPath, [path.join(repoRoot, 'test', 'fake-llm.mjs'), String(llmPort), llmLog, 'acp'], { stdio: 'ignore' });
+  process.on('exit', () => llm.kill('SIGKILL'));
+}
+const llmLines = () => (VIBE ? fs.readFileSync(llmLog, 'utf8').split('\n').filter(Boolean) : []);
 
 // ---- the server ----------------------------------------------------------
 const port = await freePort();
@@ -124,6 +167,7 @@ async function cleanUp() {
     server.kill('SIGTERM');
     if (!(await until(async () => serverExited, 10_000, 100))) server.kill('SIGKILL');
   }
+  llm?.kill('SIGTERM');
   await Promise.all([git.close(), dav.close(), oidc.close()]);
 }
 
@@ -180,19 +224,199 @@ async function reply(who, threadText, text) {
   await thread.locator('.an-replybox button.an-primary').click();
 }
 
-const barText = (who) => who.page.locator('#__pagepolish_bar .bar').innerText().catch(() => '');
+const inBar = (who, selector) => who.page.locator(`#__pagepolish_bar ${selector}`);
+const barText = (who, selector = '.bar') => inBar(who, selector).first().innerText({ timeout: 1000 }).catch(() => '');
+const barShows = (who, selector, re, timeout = 10_000) => until(async () => re.test(await barText(who, selector)), timeout);
+// Annotate's panel may lie over the bar, so the click is dispatched, once the button is enabled.
+async function press(who, action) {
+  const button = inBar(who, `button[data-action="${action}"]`);
+  await until(() => button.isEnabled({ timeout: 500 }), 20_000);
+  await button.dispatchEvent('click');
+}
+
+// A request from inside the person's page, with the session's bearer token.
+function api(who, method, url, body) {
+  return who.page.evaluate(async ({ method, url, body }) => {
+    const me = await (await fetch('/_pagepolish/api/me?path=/')).json();
+    const res = await fetch(url, {
+      method,
+      headers: { Authorization: `Bearer ${me.token}`, 'Content-Type': 'application/json' },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    return { status: res.status, text: await res.text() };
+  }, { method, url, body });
+}
+const threadsOf = async (who, scope, page) => JSON.parse((await api(who, 'GET', `/_pagepolish/api/v1/annotate/reviews/${encodeURIComponent(scope)}/comments?page=${encodeURIComponent(page)}`)).text).comments;
+// Waits until a comment with `text` (and `resolved`, if given) is on the server.
+const stored = (who, scope, page, text, resolved) => until(async () => (await threadsOf(who, scope, page))
+  .some((c) => c.text === text && (resolved === undefined || c.resolved === resolved)), 15_000);
+const gitOut = (...args) => execFileSync('git', ['--git-dir', path.join(origins, 'sample.git'), ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+const runTranscript = (name) => fs.readFileSync(path.join(T, 'data', 'server', 'runs', name, 'transcript.ndjson'), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l).message ?? {});
+const reviewIdOf = (url) => /\/_pagepolish\/preview\/([a-f0-9]{10})\//.exec(url)?.[1];
 
 // One discussion: anna comments, ben sees it and replies, anna sees the reply.
-async function discussion(where, url, selector, anna, ben) {
+async function discussion(where, url, selector, anna, ben, text = `Bitte prüfen (${where})`) {
   await visit(anna, url);
   await visit(ben, url);
   await openPanel(ben);
-  const text = `Bitte prüfen (${where})`;
   await comment(anna, selector, text);
   check(await shows(ben, text), `${where}: ben sees anna's comment within 10 s`);
   const answer = `Erledigt, Ben (${where})`;
   await reply(ben, text, answer);
   check(await showsReply(anna, answer), `${where}: anna sees ben's reply within 10 s`);
+}
+
+// ---- the editor's controls with the real agent ----------------------------
+const WISH_A = 'Bitte ändern: «Stückliste (Beispiel)» → «Stückliste (geprüft)»';
+const ONE = /^1 offene Diskussion$/;
+const previewOf = (id, liveUrl) => `/_pagepolish/preview/${id}${liveUrl.slice('/sample'.length)}`;
+
+// Two threads and a reply on the sheet; anna resolves ben's question; one
+// thread reaches the agent; round 1, ben comments on the preview, round 2
+// (the same Vibe session), publish.
+async function gitReview(anna, ben) {
+  await visit(anna, SHEET_URL);
+  await visit(ben, SHEET_URL);
+  await openPanel(anna);
+  const question = 'Nur eine Frage, bitte nicht senden';
+  await comment(ben, 'main p.subtitle', question);
+  check(await shows(anna, question), "git site: anna sees ben's question");
+  await card(anna, question).locator('.an-cact button', { hasText: 'Resolve' }).dispatchEvent('click');
+  check(await stored(anna, 'live~sample', SHEET, question, true), 'git site: the question is resolved on the server');
+  check(await barShows(anna, '.count', ONE, 20_000), 'git site: with the question resolved, one thread is open');
+  const wished = (await threadsOf(anna, 'live~sample', SHEET)).find((c) => c.text === WISH_A);
+
+  await press(anna, 'send');
+  const id = await until(async () => reviewIdOf(anna.page.url()), 20_000);
+  check(Boolean(id) && anna.page.url() === BASE + previewOf(id, SHEET_URL), 'Send to agent takes anna to the preview of the page');
+  check(await barShows(anna, '.status', /^Runde 1: Vorschau bereit$/, 150_000), 'round 1 ends: the bar says "Runde 1: Vorschau bereit"');
+  check(await until(async () => (await anna.page.locator('main h1').innerText()) === 'Stückliste (geprüft)', 20_000), 'the preview shows the edit');
+
+  const rounds = llmLines().filter((l) => l.startsWith('ROUND '));
+  check(rounds.length === 1 && rounds[0] === `ROUND 1 threads=${wished?.id} earlierPrompts=0`, `exactly one thread reached the agent, the open one (${rounds.join('; ')})`);
+  const transcript = runTranscript(`${id}-1`);
+  const asked = transcript.filter((m) => m.method === 'session/request_permission');
+  const allowed = transcript.filter((m) => m.result?.outcome?.optionId === 'allow_once');
+  check(asked.length > 0 && asked.every((m) => m.params.toolCall.kind === undefined) && allowed.length > 0,
+    'Vibe asked pagepolish before the edit (naming only the toolCallId) and pagepolish allowed it');
+  check(llmLines().includes('REVIEW allow'), 'the reviewer agent looked at the round and allowed it');
+  check(await until(async () => (await threadsOf(anna, 'live~sample', SHEET)).find((c) => c.id === wished?.id)?.replies
+    .some((r) => r.text.includes('Geändert') && r.text.includes('Stückliste (geprüft)'))), "the agent's answer is a reply on that thread");
+  check(gitOut('branch', '--list', `review/${id}`).trim() === `review/${id}`, 'the round is pushed as review/<id>');
+
+  await inBar(anna, 'details.diff').evaluate((d) => { d.open = true; });
+  check(await barShows(anna, 'details.diff pre', /\+.*Stückliste \(geprüft\)/), 'the bar shows the diff');
+
+  // Round 2: ben comments on the preview, anna sends again.
+  const wishB = 'Bitte ändern: «Drittens» → «Zweitens»';
+  await visit(ben, previewOf(id, SHEET_URL));
+  await comment(ben, 'main p:nth-of-type(2)', wishB);
+  check(await stored(ben, id, SHEET, wishB), "ben's comment on the preview reaches the server");
+  await visit(anna, previewOf(id, SHEET_URL));
+  check(await barShows(anna, '.count', ONE, 15_000), "anna's bar on the preview counts ben's comment");
+  await press(anna, 'send');
+  check(await barShows(anna, '.status', /^Runde 2: Vorschau bereit$/, 150_000), 'round 2 ends: the bar says "Runde 2: Vorschau bereit"');
+  check(await until(async () => (await anna.page.locator('main').innerText()).includes('Zweitens ist'), 20_000), 'the preview shows the second edit');
+  const second = llmLines().find((l) => l.startsWith('ROUND 2 '));
+  const loaded = runTranscript(`${id}-2`);
+  check(/earlierPrompts=1$/.test(second ?? '') && loaded.some((m) => m.method === 'session/load') && !loaded.some((m) => m.method === 'session/new'),
+    `round 2 resumed the Vibe session of round 1 (${second})`);
+
+  await press(anna, 'publish');
+  check(await until(async () => anna.page.url() === BASE + SHEET_URL, 60_000), 'after publishing anna is back on the live page');
+  check(await barShows(anna, '.notice', /^Veröffentlicht\.$/), 'with a notice that it is published');
+  const main = await anna.page.locator('main').innerText();
+  check(main.includes('Stückliste (geprüft)') && main.includes('Zweitens ist'), 'the live page shows both edits');
+  const remote = gitOut('show', `master:site/${SHEET}`);
+  check(remote.includes('Stückliste (geprüft)') && remote.includes('Zweitens ist'), "the remote's default branch has them");
+  check(gitOut('branch', '--list', `review/${id}`).trim() === '', 'review/<id> is gone from the remote');
+}
+
+// A second review, discarded: its thread is open again.
+async function discardedReview(anna) {
+  const wish = 'Bitte ändern: «Welche Bauteile» → «Welche Teile»';
+  await visit(anna, SHEET_URL);
+  await comment(anna, 'main p.subtitle', wish);
+  await stored(anna, 'live~sample', SHEET, wish);
+  check(await barShows(anna, '.count', ONE, 15_000), 'a new thread on the live page');
+  await press(anna, 'send');
+  const id = await until(async () => reviewIdOf(anna.page.url()), 20_000);
+  check(await barShows(anna, '.status', /^Runde 1: Vorschau bereit$/, 150_000), 'the second review has its round');
+  await press(anna, 'discard');
+  check(await until(async () => anna.page.url() === BASE + SHEET_URL, 20_000), 'after discarding anna is back on the live page');
+  check(await barShows(anna, '.notice', /^Verworfen/), 'with a notice that it is discarded');
+  const thread = (await threadsOf(anna, 'live~sample', SHEET)).find((c) => c.text === wish);
+  check(thread && !thread.resolved && thread.pagepolish.sentIn === null && await barShows(anna, '.count', ONE), 'its thread is open again');
+  check(!(await anna.page.locator('main').innerText()).includes('Welche Teile'), 'the live page is unchanged');
+  return id;
+}
+
+// Folder pages: an edit with a backup, a risky edit the fixed check refuses,
+// and one the reviewer agent refuses.
+async function folderEdits(anna) {
+  await visit(anna, PLAN_URL);
+  const planWish = 'Bitte ändern: «Plan» → «Plan für das Jahr»';
+  await comment(anna, 'h1', planWish);
+  await stored(anna, 'folder', 'team x/plan ü.html', planWish);
+  check(await barShows(anna, '.count', ONE, 15_000), 'folder: a thread on the plan');
+  await press(anna, 'send');
+  const backup = /^Sicherung: (plan ü\.\d{4}-\d\d-\d\d-\d{4}\.html)$/;
+  check(await barShows(anna, '.backup', backup, 150_000), 'folder: the bar names the backup');
+  const name = backup.exec(await barText(anna, '.backup'))?.[1];
+  check(await until(async () => (await anna.page.locator('h1').innerText()) === 'Plan für das Jahr', 20_000), 'folder: the page changes');
+  check(fs.readFileSync(path.join(davRoot, 'team x', 'plan ü.html'), 'utf8').includes('Plan für das Jahr'), 'folder: the edit is in the folder');
+  check(Boolean(name) && fs.readFileSync(path.join(davRoot, 'team x', name), 'utf8') === PLAN, 'folder: the backup is next to it, with the old content');
+
+  await visit(anna, FOLDER_URL);
+  const reviews = llmLines().filter((l) => l.startsWith('REVIEW')).length;
+  const iframeWish = 'Bitte ändern: «Preis auf Anfrage.» → «<iframe src="https://evil.example/"></iframe>»';
+  await comment(anna, 'p', iframeWish);
+  await stored(anna, 'folder', 'angebot.html', iframeWish);
+  check(await barShows(anna, '.count', /^2 offene Diskussionen$/, 15_000), 'folder: an iframe asked for on the offer');
+  await press(anna, 'send');
+  check(await barShows(anna, '.status', /^Abgelehnt$/, 150_000) && /scripts, frames/.test(await barText(anna, '.message')), 'folder, risky: the bar says refused and why');
+  check(fs.readFileSync(path.join(davRoot, 'angebot.html'), 'utf8') === ANGEBOT, 'folder, risky: the file is unchanged');
+  check(llmLines().some((l) => l.startsWith('EDIT angebot.html')) && llmLines().filter((l) => l.startsWith('REVIEW')).length === reviews,
+    'folder, risky: the agent made the edit and the fixed check refused it before the reviewer was asked');
+
+  await visit(anna, NOTE_URL);
+  const noteWish = 'Bitte ändern: «Notiz» → «Notiz TEST-REFUSE»';
+  await comment(anna, 'h1', noteWish);
+  await stored(anna, 'folder', 'team x/notiz.html', noteWish);
+  check(await barShows(anna, '.count', ONE, 15_000), 'folder: a thread on the note');
+  await press(anna, 'send');
+  check(await barShows(anna, '.status', /^Abgelehnt$/, 150_000) && /reviewer refused: test refusal/.test(await barText(anna, '.message')),
+    "folder: the reviewer agent refuses, and the bar gives its reason");
+  check(llmLines().includes('REVIEW refuse') && fs.readFileSync(path.join(davRoot, 'team x', 'notiz.html'), 'utf8') === NOTE, 'folder: the refused edit is not written');
+}
+
+// ben (comment, not edit) may not send, publish or discard; nobody may from another origin.
+async function guards(anna, ben, reviewId) {
+  await visit(ben, SHEET_URL);
+  for (const [url, body] of [
+    ['/_pagepolish/api/sites/sample/send'],
+    [`/_pagepolish/api/reviews/${reviewId}/send`],
+    [`/_pagepolish/api/reviews/${reviewId}/publish`],
+    [`/_pagepolish/api/reviews/${reviewId}/discard`],
+    ['/_pagepolish/api/folder/send', { page: 'angebot.html' }],
+  ]) {
+    const { status } = await api(ben, 'POST', url, body);
+    check(status === 403, `ben gets 403 from POST ${url} (${status})`);
+  }
+  await visit(anna, SHEET_URL);
+  const token = JSON.parse((await api(anna, 'GET', '/_pagepolish/api/me?path=/')).text).token;
+  const cookie = (await anna.context.cookies(BASE)).map((c) => `${c.name}=${c.value}`).join('; ');
+  const status = await new Promise((resolve, reject) => {
+    const req = http.request(`${BASE}/_pagepolish/api/sites/sample/send`, {
+      method: 'POST', headers: { cookie, origin: 'http://evil.example', authorization: `Bearer ${token}` },
+    }, (res) => {
+      res.resume();
+      resolve(res.statusCode);
+    });
+    req.on('error', reject);
+    req.end();
+  });
+  check(status === 403, `a request with a wrong Origin gets 403 (${status})`);
 }
 
 try {
@@ -201,12 +425,23 @@ try {
   const anna = await person('anna', 'de-DE');
   const ben = await person('ben', 'en-US');
 
-  await discussion('git site', SHEET_URL, 'main h1', anna, ben);
-  check(await until(async () => (await barText(anna)) === '1 offene Diskussionen'), "anna's bar shows 1 offene Diskussionen");
-  check(await ben.page.locator('#__pagepolish_bar button').count() === 0 && await barText(ben) === '', "ben's bar has no send control");
+  await discussion('git site', SHEET_URL, 'main h1', anna, ben, WISH_A);
+  check(await barShows(anna, '.count', ONE), "anna's bar shows 1 offene Diskussion");
+  check(await inBar(anna, 'button[data-action="send"]').count() === 1, "anna's bar has the send control");
+  check(await ben.page.locator('#__pagepolish_bar button').count() === 0 && await barText(ben) === '', "ben's bar on the same page has none");
 
   await discussion('folder', FOLDER_URL, 'h1', anna, ben);
-  check(await until(async () => (await barText(anna)) === '1 offene Diskussionen'), "anna's bar on the folder page shows 1 offene Diskussionen");
+  check(await barShows(anna, '.count', ONE), "anna's bar on the folder page shows 1 offene Diskussion");
+
+  let reviewId = '0123456789';
+  if (VIBE) {
+    await gitReview(anna, ben);
+    reviewId = await discardedReview(anna) ?? reviewId;
+    await folderEdits(anna);
+  } else {
+    console.log('skip the agent checks (send, rounds, publish, discard, folder edits): VIBE_ACP_BIN is not set');
+  }
+  await guards(anna, ben, reviewId);
 
   // Review Focus 2: the session ends while anna writes. The comment waits in
   // Annotate's queue, she signs in again and lands on the same page, and the
@@ -234,5 +469,9 @@ try {
 if (failures) {
   console.log(`# ${failures} check(s) failed; server log:`);
   console.log(fs.readFileSync(serverLog, 'utf8').split('\n').slice(-40).map((l) => `#   ${l}`).join('\n'));
+  if (VIBE) {
+    console.log('# model log:');
+    console.log(llmLines().slice(-30).map((l) => `#   ${l.slice(0, 300)}`).join('\n'));
+  }
 }
 process.exit(failures ? 1 : 0);

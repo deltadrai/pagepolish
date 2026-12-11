@@ -1,11 +1,15 @@
 // A scripted OpenAI-compatible chat endpoint for testing the real Vibe CLI
 // without a model. Usage: node fake-llm.mjs <port> <logfile> <mode>
 //   mode "probe": tries allowed and forbidden tool calls, one per turn;
-//   mode "site":  applies each "Marked text" -> "Neu: …" request with the edit tool.
+//   mode "acp":   answers pagepolish's prompts as the editing agent (each
+//                 thread asking «old» → «new» becomes one edit tool call, then
+//                 one "## <thread id>" section per thread) and as the change
+//                 reviewer ("VERDICT: allow", or refuse when the diff holds
+//                 TEST-REFUSE). Logs ROUND, EDIT, ANSWER and REVIEW lines.
 import http from 'node:http';
 import fs from 'node:fs';
 
-const [port, logFile, mode = 'site'] = process.argv.slice(2);
+const [port, logFile, mode = 'acp'] = process.argv.slice(2);
 const log = (s) => fs.appendFileSync(logFile, s + '\n');
 
 const PROBES = process.env.FAKE_PROBES ? JSON.parse(fs.readFileSync(process.env.FAKE_PROBES, 'utf8')) : [
@@ -68,22 +72,41 @@ http.createServer(async (req, res) => {
     return say(res, 'Probe finished.');
   }
 
-  // site mode: the latest user message holds the review round.
+  // acp mode. Requests without tools are Vibe's own (it names the session).
+  if (!data.tools?.length) return say(res, 'Seitenpflege');
+  // The latest user message that holds a pagepolish prompt decides.
   const users = messages.filter((m) => m.role === 'user');
-  const prompt = text(users[users.length - 1] || {});
-  const page = /## Page: (.+)/.exec(prompt)?.[1];
-  const marked = /Marked text: "([^"]+)"/.exec(prompt)?.[1];
-  const wanted = /Neu: ([^\n>]+)/.exec(prompt)?.[1]?.trim();
-  const toolsSinceUser = messages.slice(messages.lastIndexOf(users[users.length - 1]) + 1).filter((m) => m.role === 'tool');
-  const forced = /Schreibe: (\S+)/.exec(prompt)?.[1];
-  if (forced && toolsSinceUser.length === 0) {
-    log(`WRITE ${forced}`);
-    return toolCall(res, 1, 'write_file', { path: forced, content: 'x' });
+  const ours = users.filter((m) => /^# Round \d+ for /m.test(text(m)) || /^BEGIN-DIFF-/m.test(text(m)));
+  const current = ours[ours.length - 1];
+  if (!current) return say(res, 'ok');
+  const prompt = text(current);
+  const toolsSince = messages.slice(messages.lastIndexOf(current) + 1).filter((m) => m.role === 'tool');
+
+  const diff = /^BEGIN-DIFF-[0-9a-f]+$([\s\S]*?)^END-DIFF-/m.exec(prompt)?.[1];
+  if (diff !== undefined) {
+    const refuse = diff.includes('TEST-REFUSE');
+    log(`REVIEW ${refuse ? 'refuse' : 'allow'}`);
+    return say(res, refuse ? 'The change carries the test marker.\nVERDICT: refuse — test refusal' : 'Only text changes.\nVERDICT: allow');
   }
-  if (page && marked && wanted && toolsSinceUser.length === 0) {
-    log(`EDIT ${page}: "${marked}" -> "${wanted}"`);
-    return toolCall(res, 1, 'edit', { file_path: page, old_string: marked, new_string: wanted });
+
+  // The threads, and in each the request «old» → «new» if it has one.
+  const threads = prompt.split(/^### Thread /m).slice(1).map((block) => {
+    const id = block.slice(0, block.indexOf('\n')).trim();
+    const page = /^Page: (.*)$/m.exec(block)?.[1];
+    const wish = /«([^»]+)» → «([^»]*)»/.exec(block);
+    return { id, page, from: wish?.[1], to: wish?.[2] };
+  });
+  const edits = threads.filter((t) => t.from !== undefined);
+  if (toolsSince.length === 0) {
+    const round = /^# Round (\d+) for /m.exec(prompt)[1];
+    log(`ROUND ${round} threads=${threads.map((t) => t.id).join(',')} earlierPrompts=${ours.length - 1}`);
   }
-  const outcome = toolsSinceUser.length ? text(toolsSinceUser[toolsSinceUser.length - 1]).slice(0, 200) : 'nichts zu tun';
-  return say(res, `- ${page || 'Seite'}: „${marked || '?'}“ ersetzt durch „${wanted || '?'}“ (${outcome.replace(/\s+/g, ' ')})`);
+  if (toolsSince.length < edits.length) {
+    const e = edits[toolsSince.length];
+    log(`EDIT ${e.page}: "${e.from}" -> "${e.to}"`);
+    return toolCall(res, toolsSince.length + 1, 'edit', { file_path: e.page, old_string: e.from, new_string: e.to });
+  }
+  const results = toolsSince.map((m) => text(m).replace(/\s+/g, ' ').slice(0, 200));
+  log(`ANSWER ${threads.map((t) => t.id).join(',')}${results.length ? ` after ${results.join(' | ')}` : ''}`);
+  return say(res, threads.map((t) => `## ${t.id}\n${t.from !== undefined ? `Geändert in ${t.page}: „${t.to}“.` : 'Nichts zu ändern.'}`).join('\n\n'));
 }).listen(Number(port), '127.0.0.1', () => log(`fake LLM on ${port} (${mode})`));

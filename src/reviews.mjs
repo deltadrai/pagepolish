@@ -13,7 +13,7 @@ import path from 'node:path';
 import { buildPrompt, parseReplies } from './agent/prompt.mjs';
 import { askReviewer, riskyPaths, textChanges } from './agent/review.mjs';
 import * as G from './git.mjs';
-import { applyChanges, diffWorkdir, readRegular } from './workdir.mjs';
+import { applyChanges, diffWorkdir, newWorkdirName, readRegular } from './workdir.mjs';
 
 export class ReviewError extends Error {
   constructor(status, message) {
@@ -68,8 +68,10 @@ export class Reviews {
     return (typeof id === 'string' && ID.test(id) && this.#all().get(id)) || null;
   }
 
+  // Spec 6.2: whoever may view sites sees previews (and comments on them
+  // with the comment role); sending, publishing and discarding need edit.
   canSee(user, review) {
-    return review.requester.id === user.id || Boolean(user.roles?.edit);
+    return review.requester.id === user.id || Boolean(user.roles?.view);
   }
 
   openFor(siteName) {
@@ -193,7 +195,7 @@ export class Reviews {
       const at = now();
       const review = {
         id, site: siteName, requester: { id: user.id, name: user.name }, status: 'open', branch, base,
-        sessionId: null, running: false, publishing: false, queued: false, rounds: [], staged: null,
+        sessionId: null, workdir: null, running: false, publishing: false, queued: false, rounds: [], staged: null,
         createdAt: at, updatedAt: at, error: null, notice: null,
       };
       this.#all().set(id, review);
@@ -273,7 +275,10 @@ export class Reviews {
       const folder = path.join(dir, site.dir);
       await G.discardChanges(dir);
 
-      const prepared = await this.agent.prepare({ from: folder });
+      // The same workdir path every round: a resumed session (Vibe's) keeps
+      // working in the directory it started in.
+      review.workdir ??= newWorkdirName();
+      const prepared = await this.agent.prepare({ from: folder, name: review.workdir });
       work = prepared.dir;
       const prompt = buildPrompt({
         target: { kind: 'site', name: site.name },

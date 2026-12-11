@@ -3,7 +3,8 @@
 // looking at it. It sees no comment, no thread and no site rules (so the
 // request that caused the change cannot argue for it), runs in an empty
 // workdir with every tool call rejected, and anything but a clear "allow"
-// counts as a refusal. Git rounds turn a refusal into a warning, folder edits
+// counts as a refusal. It runs with a home of its own, seeded only with the
+// agent's configuration. Git rounds turn a refusal into a warning, folder edits
 // follow [review].folder (spec 6.6).
 import crypto from 'node:crypto';
 import { isRisky } from '../workdir.mjs';
@@ -141,6 +142,8 @@ export function makeChangeReviewer({ agent, settings }) {
           sessionId: null,
           runName: `review-${new Date().toISOString().replace(/[:.]/g, '-')}`,
           tools: 'none',
+          // Nothing the editing agent left in the shared home may steer the reviewer.
+          freshHome: true,
           command: review.command ?? editor.command,
           timeLimit: review.timeLimit,
         });
