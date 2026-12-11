@@ -154,7 +154,26 @@ const schemes = (words) => new RegExp(`(?<![a-z0-9+.\\-])(?:${words.map(spaced).
 const URL_SCHEME = schemes(['https:', 'http:', 'wss:', 'ws:', 'ftp:']);
 const CODE_SCHEME = schemes(['javascript:', 'vbscript:', 'data:text/html']);
 
-const NAMED = { colon: ':', tab: '\t', newline: '\n', sol: '/', bsol: '\\', lpar: '(', rpar: ')', quot: '"', apos: "'", lt: '<', gt: '>', amp: '&' };
+// Every named character reference (WHATWG table) whose text has an ASCII
+// character, plus nbsp as a space. Names are matched case-insensitively
+// (more than a browser decodes: only more false alarms).
+const NAMED = {
+  AMP: '&', amp: '&', LT: '<', lt: '<', GT: '>', gt: '>', QUOT: '"', quot: '"', apos: "'", nbsp: ' ',
+  Tab: '\t', NewLine: '\n', excl: '!', num: '#', dollar: '$', percnt: '%', lpar: '(', rpar: ')', ast: '*', midast: '*',
+  plus: '+', comma: ',', period: '.', sol: '/', colon: ':', semi: ';', equals: '=', quest: '?', commat: '@',
+  lsqb: '[', lbrack: '[', bsol: '\\', rsqb: ']', rbrack: ']', Hat: '^', lowbar: '_', UnderBar: '_', grave: '`',
+  DiacriticalGrave: '`', lcub: '{', lbrace: '{', verbar: '|', vert: '|', VerticalLine: '|', rcub: '}', rbrace: '}',
+  nvlt: '<\u20d2', nvgt: '>\u20d2', bne: '=\u20e5', fjlig: 'fj',
+};
+const NAMED_ANY_CASE = new Map(Object.entries(NAMED).map(([name, text]) => [name.toLowerCase(), text]));
+// Decoded without a ";" too (the legacy names among them).
+const LEGACY = /^(amp|lt|gt|quot|nbsp)/i;
+function named(m, name, semicolon) {
+  const text = semicolon ? NAMED_ANY_CASE.get(name.toLowerCase()) : undefined;
+  if (text !== undefined) return text;
+  const legacy = LEGACY.exec(name);
+  return legacy ? NAMED_ANY_CASE.get(legacy[1].toLowerCase()) + m.slice(1 + legacy[1].length) : m;
+}
 const codePoint = (n, fallback) => (n <= 0x10ffff ? String.fromCodePoint(n) : fallback);
 
 // A percent escape of / \ ? # decodes to a private-use stand-in first: a URL
@@ -168,8 +187,8 @@ const unmark = (text) => text.replace(/[\ue000-\ue003]/g, (c) => '/\\?#'[c.charC
 // escapes and (with `css`) CSS escapes decoded, lowercased.
 function decode(text, css) {
   let t = text
-    .replace(/&#x([0-9a-f]+);?|&#(\d+);?|&([a-z]+);/gi, (m, hex, dec, name) => {
-      if (name !== undefined) return NAMED[name.toLowerCase()] ?? m;
+    .replace(/&#x([0-9a-f]+);?|&#(\d+);?|&([a-z][a-z0-9]*)(;?)/gi, (m, hex, dec, name, semicolon) => {
+      if (name !== undefined) return named(m, name, semicolon);
       return codePoint(hex !== undefined ? parseInt(hex, 16) : Number(dec), m);
     })
     .replace(/%([0-9a-f]{2})/gi, (_, h) => STAND_IN[h.toLowerCase()] ?? String.fromCharCode(parseInt(h, 16)));
@@ -247,11 +266,11 @@ function common(a, b) {
   return { pre, suf };
 }
 
-// Hosts (R26). A host starts after a URL scheme and its slashes, or after a
+// Hosts (R26-R28). A host starts after a URL scheme and its slashes, or after a
 // run of 2+ slashes ("/\" is "//"). Candidates: the text from every host
 // start, and from after every "@" up to HOST_MAX characters past the last
 // host start or still in its authority (no / \ ? # since), each cut at
-// HOST_END. Whichever "@" a browser takes as the last one and wherever it
+// HOST_END (not at ' " ( ) , ;: a host may hold them). Whichever "@" a browser takes as the last one and wherever it
 // ends the attribute value, its host is among them. Also cut at ":" (the
 // port; not inside "[…]"): a browser's host ends there too, and it keeps
 // the candidates from overlapping, so all keys together are at most twice
@@ -264,7 +283,7 @@ const codes = (chars) => {
   for (const c of chars) table[c.charCodeAt(0)] = 1;
   return table;
 };
-const HOST_END = codes('/\\?#"\'()<>,;@ ');
+const HOST_END = codes('/\\?#@<> ');
 const AUTHORITY_END = /[/\\?#]/g;
 const [SLASH, BACKSLASH, COLON, OPEN, CLOSE] = ['/', '\\', ':', '[', ']'].map((c) => c.charCodeAt(0));
 
