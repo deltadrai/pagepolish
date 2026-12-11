@@ -454,3 +454,66 @@ test('HTTP: send, review, diff, preview, api/me, Annotate scope, publish', async
   assert.deepEqual((await (await call(app, lead, 'GET', `/_pagepolish/api/me?path=${encodeURIComponent(`/sample${SHEET_URL}`)}`)).json()).reviews, []);
   assert.equal((await call(app, lead, 'POST', `/_pagepolish/api/reviews/${id}/discard`)).status, 409);
 });
+
+// A preview runs the agent's page with the visitor's rights: while a
+// committed round carries warnings the visitor has not opened the preview
+// past (?ack=<round>), its pages are a held view with the warnings and a link.
+test('HTTP: a preview with unacknowledged warnings is held', async (t) => {
+  const risky = ORIGINAL.replace('</main>', '<script>alert(1)</script></main>');
+  let answer = { verdict: 'refuse', reason: 'adds <b>a script</b>', error: null };
+  const reviewer = { review: async () => answer };
+  const { app, reviews, fake } = await setup(t, { reviewer, steps: [{ local: [SHEET, risky] }, say('## t1\nx\n## t2\ny')] });
+  const lead = await signIn(app, 'anna', ['pages', 'leads']);
+  const viewer = await signIn(app, 'ben', ['pages']);
+  const { id } = await reviews.sendSite(anna, 'sample');
+  assert.equal((await roundDone(reviews, id)).rounds[0].warnings.length, 2);
+  const page = (who, query = '', rel = SHEET_URL) => call(app, who, 'GET', `/_pagepolish/preview/${id}${rel}${query}`);
+
+  async function held(res, ack) {
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('cache-control'), 'no-store');
+    const html = await res.text();
+    assert.doesNotMatch(html, /alert\(1\)/, 'none of the agent\'s page');
+    assert.match(html, new RegExp(`<a class="open-anyway" href="\\?ack=${ack}">Open the preview anyway</a>`));
+    assert.match(html, /<script src="\/_pagepolish\/bar\.js" defer><\/script>/, 'with the bar');
+    return html;
+  }
+  const content = async (res) => {
+    assert.equal(res.status, 200);
+    return res.text();
+  };
+
+  const first = await held(await page(lead), 1);
+  assert.match(first, /<li>Round 1: adds or changes scripts, frames or event handlers in /);
+  assert.match(first, /<li>Round 1: reviewer: adds &#60;b&#62;a script&#60;\/b&#62;<\/li>/, 'the warnings, escaped');
+  await held(await page(viewer), 1);
+  await held(await page(lead, '', '/'), 1);
+  for (const bad of ['?ack=0', '?ack=x', '?ack=', '?ack=1e9x']) await held(await page(lead, bad), 1);
+  assert.match(await content(await page(lead, '?ack=1')), /alert\(1\)/, 'opened past round 1');
+  assert.match(await content(await page(viewer, '?ack=1')), /alert\(1\)/);
+  assert.equal((await page(lead, '', '/img/logo.svg')).status, 200, 'files other than pages are not held');
+
+  // Round 2 has no warnings of its own; round 1's still hold every page not opened past it.
+  answer = { verdict: 'allow', reason: '', error: null };
+  thread(app, id, 'p1', 'Bitte auch Drittens korrigieren.');
+  const second = risky.replace('Drittens', 'Zweitens');
+  fake.setScript([{ local: [SHEET, second] }, say('## p1\nok')]);
+  reviews.sendReview(anna, id);
+  const two = await roundDone(reviews, id);
+  assert.equal(two.rounds[1].status, 'ready', two.rounds[1].error);
+  assert.deepEqual(two.rounds[1].warnings, []);
+  await held(await page(lead), 1);
+  assert.match(await content(await page(lead, '?ack=1')), /Zweitens/);
+
+  // Round 3 has warnings again: opened past round 1 is not past round 3.
+  answer = { verdict: 'refuse', reason: 'adds a form', error: null };
+  thread(app, id, 'p2', 'Noch ein Formular.');
+  fake.setScript([{ local: [SHEET, second.replace('</main>', '<form action="https://x.example/"></form></main>')] }, say('## p2\nok')]);
+  reviews.sendReview(anna, id);
+  assert.deepEqual((await roundDone(reviews, id)).rounds[2].warnings, ['reviewer: adds a form']);
+  const both = await held(await page(lead, '?ack=1'), 3);
+  assert.doesNotMatch(both, /<li>Round 1/, 'only the warnings not opened past');
+  assert.match(both, /<li>Round 3: reviewer: adds a form<\/li>/);
+  assert.match(await held(await page(lead), 3), /<li>Round 1: reviewer: adds &#60;b&#62;/);
+  assert.match(await content(await page(lead, '?ack=3')), /x\.example/);
+});

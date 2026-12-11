@@ -28,6 +28,12 @@ const SUMMARY_MAX = 8000;
 const now = () => new Date().toISOString();
 const clip = (s, n) => (s.length > n ? `${s.slice(0, n)}…` : s);
 
+// The rounds of `review` whose committed changes carry warnings that a
+// visitor has not opened the preview past: `ack` is the round they opened it
+// past (the preview's ?ack=<n>), 0 for none. Rounds only grow, so a page that
+// has such a round keeps it for as long as it is open.
+export const unacknowledged = (review, ack) => review.rounds.filter((r) => r.commit && r.warnings.length && r.n > ack);
+
 // A git author name: no angle brackets or line breaks.
 const authorName = (name) => String(name ?? '').replace(/[<>\r\n]/g, '').trim() || 'pagepolish';
 

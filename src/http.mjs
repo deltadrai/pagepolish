@@ -13,7 +13,8 @@
 //   /_pagepolish/api/reviews/<id>/send|publish|discard   POST
 //   /_pagepolish/api/folder/send               POST { page }: edit a folder page
 //   /_pagepolish/api/folder/status?page=…      that page's last edit
-//   /_pagepolish/preview/<id>/<path>            an open review's site folder
+//   /_pagepolish/preview/<id>/<path>[?ack=<n>]  an open review's site folder; its
+//                                 pages are held while a round after n has warnings
 //   /                             the sites the user may view
 //   /<site>/<path>                the live site, with the bar injected
 //   any other path                the WebDAV folder, if one is configured
@@ -22,7 +23,7 @@ import path from 'node:path';
 import { handleAnnotate } from './annotate-api.mjs';
 import { FolderEditError } from './folder-edit.mjs';
 import { clearLoginCookie } from './oidc.mjs';
-import { ReviewError } from './reviews.mjs';
+import { ReviewError, unacknowledged } from './reviews.mjs';
 import { BASE_HEADERS, isHtml, resolveFile, sendBuffer, sendFile } from './serve.mjs';
 import { bearerMatches, clearSessionCookie, readSession, rolesFor, sessionCookie } from './session.mjs';
 import { WebDavError } from './webdav.mjs';
@@ -44,9 +45,8 @@ function send(res, status, body, headers = {}) {
 const text = (res, status, body) => send(res, status, body, { 'Content-Type': 'text/plain; charset=utf-8', ...NO_STORE });
 const json = (res, status, value) => send(res, status, JSON.stringify(value), { 'Content-Type': 'application/json; charset=utf-8', ...NO_STORE });
 const redirect = (res, status, location, headers = {}) => send(res, status, '', { Location: location, ...NO_STORE, ...headers });
-const page = (res, status, title, body, headers = {}) => send(res, status,
-  `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeHtml(title)}</title></head><body><h1>${escapeHtml(title)}</h1>${body}</body></html>`,
-  { 'Content-Type': 'text/html; charset=utf-8', ...NO_STORE, ...headers });
+const html = (title, body) => `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeHtml(title)}</title></head><body><h1>${escapeHtml(title)}</h1>${body}</body></html>`;
+const page = (res, status, title, body, headers = {}) => send(res, status, html(title, body), { 'Content-Type': 'text/html; charset=utf-8', ...NO_STORE, ...headers });
 
 const escapeHtml = (s) => String(s).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 
@@ -380,9 +380,30 @@ export function createHandler(ctx) {
     return true;
   }
 
+  // The round up to which ?ack=<n> opens a preview past its warnings; 0 for none.
+  const ackOf = (url) => {
+    const ack = url.searchParams.get('ack') ?? '';
+    return /^[1-9][0-9]{0,5}$/.test(ack) ? Number(ack) : 0;
+  };
+
+  // In place of a preview page whose review has warnings the visitor has not
+  // opened past: the warnings and a link that does, with the bar (spec 9: the
+  // page would run with the visitor's rights). Every way into a preview —
+  // the bar's reload, a link, the return from the login — ends here.
+  function held(req, res, review, pending, rest) {
+    const items = pending.flatMap((r) => r.warnings.map((w) => `<li>Round ${r.n}: ${escapeHtml(w)}</li>`)).join('');
+    const live = `/${[review.site, ...rest].map(encodeURIComponent).join('/')}`;
+    const body = '<p>The agent\'s changes in this review carry warnings. A preview runs in your browser with your rights, '
+      + 'so it is only opened when you choose to.</p>'
+      + `<ul class="warnings">${items}</ul>`
+      + `<p><a class="open-anyway" href="?ack=${pending.at(-1).n}">Open the preview anyway</a> · <a href="${escapeHtml(live)}">Live page</a></p>`;
+    sendBuffer(req, res, Buffer.from(html('Preview held', body)), { html: true, cache: 'no-store' });
+  }
+
   // /_pagepolish/preview/<id>/<path>: an open review's site folder as the
-  // live site would serve it, never cached. A closed review sends the
-  // browser to the live page.
+  // live site would serve it, never cached; its pages held while the review
+  // has warnings not opened past. A closed review sends the browser to the
+  // live page.
   async function preview(req, res, url, pathname, user, [, , id, ...rest]) {
     const review = visibleReview(user, id);
     if (!review) return text(res, 404, 'Not found');
@@ -397,6 +418,8 @@ export function createHandler(ctx) {
       const dir = !isDir && resolveFile(root, `${rel}/index.html`);
       return dir ? redirect(res, 301, `${pathname}/${url.search}`) : text(res, 404, 'Not found');
     }
+    const pending = isHtml(file) ? unacknowledged(review, ackOf(url)) : [];
+    if (pending.length) return held(req, res, review, pending, rest);
     try {
       await sendFile(req, res, file, { html: isHtml(file), cache: 'no-store' });
     } catch (error) {

@@ -11,8 +11,10 @@
  *   agent" (the next round), "Publish" and "Discard"; on a folder page
  *   "Send to agent" and the page's last agent edit with its backup.
  * The agent writes the preview, and a page runs in the browser with the
- * editor's rights: a round with warnings is never loaded by itself, only
- * through an explicit link.
+ * editor's rights: a preview is opened past a round's warnings only through
+ * an explicit link (?ack=<round>). The server holds such pages too; the bar
+ * never loads one by itself, and once a round with warnings this page was
+ * not opened past has ended, the page stays held for as long as it is open.
  * Server and comment text only ever goes in as textContent.
  * One file, no build step, no dependencies. */
 (function () {
@@ -29,7 +31,7 @@
       changes: 'Changes', loading: 'Loading …', round: function (n) { return 'Round ' + n + ': '; },
       reviewBy: function (name) { return 'Review by ' + name + ': '; },
       backup: function (names) { return 'Backup: ' + names; },
-      openAnyway: 'Open the preview anyway',
+      openAnyway: 'Open the preview anyway', withWarnings: ' (with warnings)',
       published: 'Published.', discarded: 'Discarded; the threads are open again.', failedRequest: 'The request failed.',
       phase: {
         new: 'No round yet', queued: 'Queued …', running: 'The agent is revising the page …', ready: 'Preview ready',
@@ -47,7 +49,7 @@
       changes: 'Änderungen', loading: 'Wird geladen …', round: function (n) { return 'Runde ' + n + ': '; },
       reviewBy: function (name) { return 'Review von ' + name + ': '; },
       backup: function (names) { return 'Sicherung: ' + names; },
-      openAnyway: 'Vorschau trotzdem öffnen',
+      openAnyway: 'Vorschau trotzdem öffnen', withWarnings: ' (mit Warnungen)',
       published: 'Veröffentlicht.', discarded: 'Verworfen; die Diskussionen sind wieder offen.', failedRequest: 'Die Anfrage ist fehlgeschlagen.',
       phase: {
         new: 'Noch keine Runde', queued: 'In der Warteschlange …', running: 'KI überarbeitet die Seite …', ready: 'Vorschau bereit',
@@ -65,7 +67,8 @@
 
   var me = null, timer = 0, leaving = false, annotating = false, acting = false, problem = '', notice = '';
   var seenBusy = false; // this page has seen the agent at work on it
-  var held = false; // a round with warnings ended: this page was not loaded again
+  // The round this page was opened past the warnings of (?ack=<n>), as the server reads it.
+  var ACK = (function (m) { return m ? Number(m[1]) : 0; })(/[?&]ack=([1-9][0-9]{0,5})(?:&|$)/.exec(location.search));
   var diffOpen = false, diffText = null;
   try {
     notice = sessionStorage.getItem(NOTICE_KEY) || '';
@@ -129,6 +132,11 @@
   function review() { return me && me.context && me.context.kind === 'preview' && me.reviews && me.reviews[0]; }
   function job() { return me && me.folderEdit; }
   function lastRound(r) { return r.rounds[r.rounds.length - 1]; }
+  // The rounds whose committed changes carry warnings that a page opened past
+  // round `ack` has not been opened past: while there is one, the preview is held.
+  function unacknowledged(r, ack) {
+    return r.rounds.filter(function (x) { return x.commit && x.warnings.length && x.n > ack; });
+  }
 
   function busy() {
     if (!editing()) return false;
@@ -153,9 +161,9 @@
 
   // Follows what happened while the bar watched: a published or discarded
   // review sends the browser to the live page; once the agent is done with
-  // this page, the page is loaded again to show its new content, unless the
-  // round has warnings (the bar then shows them and a link). True when the
-  // page is being left.
+  // this page, the page is loaded again to show its new content, unless any
+  // round has warnings this page was not opened past (the bar then shows
+  // them and a link). True when the page is being left.
   function follow() {
     if (leaving || !editing()) return leaving;
     var r = review(), j = job();
@@ -171,9 +179,7 @@
     if (seenBusy && !now) {
       seenBusy = false;
       var changed = r ? lastRound(r) && lastRound(r).files.length : j && j.status === 'done' && j.files.length;
-      if (changed && r && lastRound(r).warnings.length) {
-        held = true;
-      } else if (changed) {
+      if (changed && !(r && unacknowledged(r, ACK).length)) {
         leaving = true;
         location.reload();
         return true;
@@ -290,7 +296,8 @@
   function sitePart(parts) {
     parts.push(countRow(sendSite));
     var items = (me.reviews || []).map(function (r) {
-      return el('li', '', t.reviewBy(r.requester) + (t.phase[r.phase] || r.phase), [link(previewUrl(r), t.preview)]);
+      var marker = unacknowledged(r, 0).length ? [el('span', 'warning', t.withWarnings)] : [];
+      return el('li', '', t.reviewBy(r.requester) + (t.phase[r.phase] || r.phase), marker.concat([link(previewUrl(r), t.preview)]));
     });
     if (items.length) parts.push(el('ul', 'reviews', null, items));
   }
@@ -305,10 +312,14 @@
     if (r.error) parts.push(el('div', 'error', r.error));
     if (round && round.error && !running) parts.push(el('div', 'error', round.error));
     if (r.notice) parts.push(el('div', 'warning', r.notice));
-    var warnings = round && !running ? round.warnings : [];
+    // Held: every warning this page was not opened past, and the link past them.
+    var pending = running ? [] : unacknowledged(r, ACK);
+    var warnings = pending.length ? pending.reduce(function (all, x) {
+      return all.concat(x.warnings.map(function (w) { return t.round(x.n) + w; }));
+    }, []) : round && !running ? round.warnings : [];
     if (warnings.length) parts.push(el('ul', 'warnings', null, warnings.map(function (w) { return el('li', 'warning', w); })));
-    if (held && warnings.length) {
-      var anyway = link(previewUrl(r), t.openAnyway);
+    if (pending.length) {
+      var anyway = link(previewUrl(r) + '?ack=' + pending[pending.length - 1].n, t.openAnyway);
       anyway.className = 'open-anyway';
       parts.push(el('div', 'row', null, [anyway]));
     }

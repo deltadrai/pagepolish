@@ -398,8 +398,11 @@ async function folderEdits(anna) {
 
 // The bar on its own, against scripted api/me answers (no server): a preview
 // whose round ends with warnings is not loaded again by itself, the bar shows
-// the warnings and a link instead; a round without warnings reloads it. A
-// finished folder edit shows its message (the reviewer's warning in "warn").
+// the warnings and a link that opens the preview past them (?ack=<round>);
+// a later round without warnings does not load it either, but on a page
+// opened past every warning it does. The live page marks reviews with
+// warnings. A finished folder edit shows its message (the reviewer's warning
+// in "warn").
 async function barGates() {
   const context = await browser.newContext({ locale: 'en-US' });
   const bar = fs.readFileSync(path.join(repoRoot, 'public', 'bar.js'), 'utf8');
@@ -417,12 +420,17 @@ async function barGates() {
   const user = { id: 'anna', name: 'Anna', roles: { view: true, comment: false, edit: true } };
   const ID = '0123456789';
   const PREVIEW = `/_pagepolish/preview/${ID}/a.html`;
-  const onPreview = (phase, round) => ({
+  const onPreview = (phase, ...rounds) => ({
     user, token: 't', context: { kind: 'preview', site: 'sample', scope: ID, page: 'a.html', live: '/sample/a.html', openThreads: 0 },
-    reviews: [{ id: ID, site: 'sample', requester: 'Anna', status: 'open', phase, preview: `/_pagepolish/preview/${ID}/`, error: null, notice: null, rounds: [round] }],
+    reviews: [{ id: ID, site: 'sample', requester: 'Anna', status: 'open', phase, preview: `/_pagepolish/preview/${ID}/`, error: null, notice: null, rounds }],
   });
   const round = (more) => ({ n: 1, status: 'running', files: [], summary: '', warnings: [], commit: null, error: null, ...more });
-  const finished = (warnings) => onPreview('ready', round({ status: 'ready', files: ['a.html'], summary: 'Geändert.', commit: 'c0ffee', warnings }));
+  const done = (warnings, n = 1) => round({ n, status: 'ready', files: ['a.html'], summary: 'Geändert.', commit: `c0ffee${n}`, warnings });
+  const finished = (warnings) => onPreview('ready', done(warnings));
+  const WARNED = done(['reviewer: adds a tracking pixel']);
+  // What the bar does after its own Send: ask api/me again now (an idle bar polls only every 15 s).
+  const poke = () => who.page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+  const href = (locator) => locator.getAttribute('href', { timeout: 1000 }).catch(() => null);
 
   // A round with warnings: no reload, the warnings and an explicit link.
   me = onPreview('running', round());
@@ -433,8 +441,49 @@ async function barGates() {
   await sleep(4000);
   check(loads.length === 1, `bar alone: a round with warnings does not reload the preview (${loads.length} loads)`);
   const anyway = inBar(who, 'a.open-anyway');
-  check(await anyway.count() === 1 && await anyway.innerText() === 'Open the preview anyway' && await anyway.getAttribute('href') === PREVIEW,
+  check(await anyway.count() === 1 && await anyway.innerText() === 'Open the preview anyway' && await href(anyway) === `${PREVIEW}?ack=1`,
     'bar alone: the bar offers "Open the preview anyway" instead');
+
+  // R48: from that held page the editor sends round 2, whose own diff is
+  // clean. Round 1's warnings still hold the page: no reload.
+  me = onPreview('running', WARNED, round({ n: 2 }));
+  await poke();
+  check(await barShows(who, '.status', /^Round 2: The agent is revising the page …$/), 'bar alone: round 2 runs from the held page');
+  me = onPreview('ready', WARNED, done([], 2));
+  check(await barShows(who, '.status', /^Round 2: Preview ready$/), 'bar alone: round 2 ends without warnings of its own');
+  await sleep(4000);
+  check(loads.length === 1, `bar alone: a clean round after one with warnings does not reload the held preview (${loads.length} loads)`);
+  check(await href(anyway) === `${PREVIEW}?ack=1` && /tracking pixel/.test(await barText(who, '.warnings')),
+    "bar alone: the held page still shows round 1's warnings and the link past them");
+
+  // A page opened past round 1: a clean round reloads it, a round with warnings does not.
+  loads.length = 0;
+  me = onPreview('running', WARNED, round({ n: 2 }));
+  await who.page.goto(`http://bar.test${PREVIEW}?ack=1`);
+  await barShows(who, '.status', /revising/);
+  me = onPreview('ready', WARNED, done([], 2));
+  check(await until(async () => loads.length === 2, 10_000), 'bar alone: a page opened past the warnings is reloaded after a clean round');
+  await barShows(who, '.status', /Preview ready$/);
+  check(await anyway.count() === 0, 'bar alone: ... and offers no link there');
+  me = onPreview('running', WARNED, done([], 2), round({ n: 3 }));
+  await poke();
+  await barShows(who, '.status', /^Round 3: /);
+  me = onPreview('ready', WARNED, done([], 2), done(['reviewer: adds a form'], 3));
+  check(await barShows(who, '.warnings', /adds a form/, 10_000), 'bar alone: round 3 has warnings again');
+  await sleep(4000);
+  check(loads.length === 2 && await href(anyway) === `${PREVIEW}?ack=3`,
+    `bar alone: a page opened past round 1 is held by round 3's warnings (${loads.length} loads)`);
+
+  // The live page marks a review with warnings; its link leads to the held view.
+  me = {
+    user, token: 't', context: { kind: 'site', site: 'sample', scope: 'live~sample', page: 'a.html', live: '/sample/a.html', openThreads: 0 },
+    reviews: [{ ...onPreview('ready', WARNED, done([], 2)).reviews[0] }, { ...finished([]).reviews[0], id: '9876543210', preview: '/_pagepolish/preview/9876543210/' }],
+  };
+  await who.page.goto('http://bar.test/sample/a.html');
+  check(await barShows(who, '.reviews li', /with warnings/), 'bar alone: the live page marks the review with warnings');
+  const items = inBar(who, '.reviews li');
+  check(await items.count() === 2 && !/warnings/.test(await items.nth(1).innerText()) && await href(items.first().locator('a')) === PREVIEW,
+    'bar alone: ... only that one, and links to its preview');
 
   // A round without warnings: the preview is loaded again by itself.
   loads.length = 0;
