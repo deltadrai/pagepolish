@@ -6,7 +6,7 @@ import { PassThrough } from 'node:stream';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { AcpConnection, RpcError, methodNotFound } from '../../src/agent/acp.mjs';
-import { decidePermission, fsRead, fsWrite } from '../../src/agent/policy.mjs';
+import { decidePermission } from '../../src/agent/policy.mjs';
 import { tmpDir } from '../helpers.mjs';
 
 const FAKE = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'fake-acp-agent.mjs');
@@ -83,8 +83,34 @@ test('incoming requests are answered from onRequest, ids echoed as given', async
 test('requests without any handler are answered with method not found', async () => {
   const p = pipes();
   p.say({ jsonrpc: '2.0', id: 1, method: 'fs/read_text_file', params: {} });
+  p.say({ jsonrpc: '2.0', id: 2, method: 'fs/write_text_file', params: { sessionId: 's', path: 'index.html', content: 'x' } });
   await p.tick();
-  assert.equal(p.lines()[0].error.code, -32601);
+  assert.deepEqual(p.lines().map((m) => m.error.code), [-32601, -32601]);
+});
+
+test('fs requests are refused when the handler only knows the permission method', async () => {
+  const p = pipes({ onRequest: (method) => { throw methodNotFound(method); } });
+  p.say({ jsonrpc: '2.0', id: 'w', method: 'fs/write_text_file', params: { path: '/etc/x', content: 'x' } });
+  await p.tick();
+  assert.deepEqual(p.lines(), [{ jsonrpc: '2.0', id: 'w', error: { code: -32601, message: 'Method not found: fs/write_text_file' } }]);
+});
+
+test('a result that cannot be serialised becomes an internal error, not a crash', async () => {
+  const p = pipes({ onRequest: (method) => (method === 'big' ? { n: 10n } : (() => { const o = {}; o.self = o; return o; })()) });
+  p.say({ jsonrpc: '2.0', id: 1, method: 'big' });
+  p.say({ jsonrpc: '2.0', id: 2, method: 'cycle' });
+  await p.tick();
+  await p.tick();
+  const lines = p.lines();
+  assert.deepEqual(lines.map((m) => [m.id, m.error?.code]), [[1, -32603], [2, -32603]]);
+});
+
+test('request() with params that cannot be serialised rejects and leaves nothing pending', async () => {
+  const p = pipes();
+  await assert.rejects(p.conn.request('x', { n: 1n }), /BigInt/);
+  const ok = p.conn.request('y');
+  p.say({ jsonrpc: '2.0', id: 2, result: 'fine' });
+  assert.equal(await ok, 'fine');
 });
 
 test('notifications reach onNotification; a throwing handler does not break the connection', async () => {
@@ -192,8 +218,6 @@ function startAgent(t, steps, { env = {}, onRequest, workdir } = {}) {
     onNotification: (method, params) => { if (method === 'session/update') updates.push(params.update); },
     onRequest: onRequest ?? ((method, params) => {
       if (method === 'session/request_permission') return decidePermission(params, workdir);
-      if (method === 'fs/read_text_file') return fsRead(params, workdir);
-      if (method === 'fs/write_text_file') return fsWrite(params, workdir);
       throw methodNotFound(method);
     }),
   });
@@ -226,40 +250,46 @@ test('AcpConnection round trip with the fake agent', async (t) => {
   await assert.rejects(agent.conn.request('nonsense'), (err) => err.code === -32601);
 });
 
-test('the policy answers the fake agent: permissions, reads and writes', async (t) => {
+test('the policy answers the fake agent; its fs requests are refused', async (t) => {
   const workdir = fs.realpathSync(tmpDir('work-'));
   fs.writeFileSync(path.join(workdir, 'index.html'), 'old');
-  fs.mkdirSync(path.join(workdir, '.git'));
-  fs.writeFileSync(path.join(workdir, '.git', 'config'), 'secret');
-  const outsideFile = path.join(tmpDir('outside-'), 'x.txt');
   const agent = startAgent(t, [
     { permission: { kind: 'edit', path: 'index.html' } },
     { permission: { kind: 'execute', path: 'index.html' } },
     { permission: { kind: 'read', path: '/etc/hostname' } },
     { permission: { kind: 'fetch' } },
     { read: 'index.html' },
-    { read: '.git/config' },
-    { write: ['new/page.html', 'fresh'] },
-    { write: ['../escape.html', 'nope'] },
-    { write: [outsideFile, 'nope'] },
-    { local: [path.join(workdir, 'direct.html'), 'around the client'] },
+    { write: ['index.html', 'overwritten'] },
+    { local: [path.join(workdir, 'direct.html'), 'by the agent itself'] },
   ], { workdir });
   await agent.conn.request('initialize', { protocolVersion: 1 });
   const { sessionId } = await agent.conn.request('session/new', { cwd: workdir, mcpServers: [] });
   assert.equal((await agent.conn.request('session/prompt', { sessionId, prompt: [] })).stopReason, 'end_turn');
   const log = agent.events().filter((e) => e.event !== 'prompt' && e.event !== 'initialize' && e.event !== 'session/new');
   assert.deepEqual(log.slice(0, 4).map((e) => e.outcome.optionId), ['allow', 'reject', 'reject', 'reject']);
-  assert.deepEqual(log[4], { event: 'read', path: 'index.html', ok: true, content: 'old' });
+  assert.equal(log[4].event, 'read');
+  assert.equal(log[4].ok, false);
+  assert.match(log[4].error, /Method not found/);
+  assert.equal(log[5].event, 'write');
   assert.equal(log[5].ok, false);
-  assert.match(log[5].error, /not allowed/);
-  assert.equal(log[6].ok, true);
-  assert.equal(fs.readFileSync(path.join(workdir, 'new/page.html'), 'utf8'), 'fresh');
-  assert.equal(log[7].ok, false);
-  assert.equal(log[8].ok, false);
-  assert.ok(!fs.existsSync(path.join(workdir, '..', 'escape.html')));
-  assert.ok(!fs.existsSync(outsideFile));
-  assert.deepEqual(log[9], { event: 'local', path: path.join(workdir, 'direct.html'), ok: true });
-  assert.equal(fs.readFileSync(path.join(workdir, 'direct.html'), 'utf8'), 'around the client');
+  assert.match(log[5].error, /Method not found/);
+  assert.equal(fs.readFileSync(path.join(workdir, 'index.html'), 'utf8'), 'old', 'nothing was written for the agent');
+  assert.deepEqual(log[6], { event: 'local', path: path.join(workdir, 'direct.html'), ok: true });
+  assert.equal(fs.readFileSync(path.join(workdir, 'direct.html'), 'utf8'), 'by the agent itself');
+  const announced = agent.updates.filter((u) => u.sessionUpdate === 'tool_call');
+  assert.equal(announced.length, 4, 'every permission request is preceded by a tool_call update');
+  assert.equal(announced[0].kind, 'edit');
+});
+
+test('the fake agent ignores garbage input instead of crashing', async (t) => {
+  const dir = tmpDir('work-');
+  const agent = startAgent(t, [{ say: 'still here' }], { workdir: dir });
+  agent.child.stdin.write('not json\n[1]\nnull\n{"jsonrpc":"2.0","id":99,"method":"initialize"}\n');
+  await agent.conn.request('initialize', { protocolVersion: 1 });
+  const { sessionId } = await agent.conn.request('session/new', { cwd: dir, mcpServers: [] });
+  await agent.conn.request('session/prompt', { sessionId, prompt: [] });
+  assert.deepEqual(text(agent.updates), ['still here']);
+  assert.ok(agent.events().some((e) => e.event === 'ignored'));
 });
 
 test('probes show what the agent process can see', async (t) => {

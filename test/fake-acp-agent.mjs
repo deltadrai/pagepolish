@@ -8,9 +8,10 @@
 //
 // Steps, run in order for each prompt, which then ends with stopReason end_turn:
 //   { permission: { kind, path } }  ask the client; logs the outcome
-//   { read: path }                  fs/read_text_file through the client
-//   { write: [path, content] }      fs/write_text_file through the client
-//   { local: [path, content] }      write with fs directly, around the client
+//   { read: path }                  send fs/read_text_file; logs the outcome
+//   { write: [path, content] }      send fs/write_text_file; logs the outcome
+//                                   (pagepolish answers both with -32601)
+//   { local: [path, content] }      write with fs directly: how this agent edits
 //   { say: text }                   agent_message_chunk
 //   { sleep: ms }                   a session/cancel ends it; the prompt then
 //                                   returns stopReason cancelled
@@ -59,6 +60,8 @@ async function runStep(sessionId, step) {
     const { kind, path: p } = step.permission;
     const toolCall = { toolCallId: `call-${nextId}`, kind, title: `${kind} ${p ?? ''}`.trim(), status: 'pending' };
     if (p) toolCall.locations = [{ path: p }];
+    // Real agents announce the tool call before asking about it.
+    send({ method: 'session/update', params: { sessionId, update: { sessionUpdate: 'tool_call', ...toolCall } } });
     const reply = await ask('session/request_permission', { sessionId, toolCall, options: OPTIONS });
     log({ event: 'permission', kind, path: p ?? null, outcome: reply.result?.outcome ?? null, error: reply.error ?? null });
   } else if (step.read !== undefined) {
@@ -106,11 +109,11 @@ async function prompt(params) {
   return { stopReason: cancelled ? 'cancelled' : 'end_turn' };
 }
 
-async function handle({ id, method, params }) {
+async function handle({ id, method, params = {} }) {
   let result;
   switch (method) {
     case 'initialize':
-      log({ event: 'initialize', clientCapabilities: params.clientCapabilities });
+      log({ event: 'initialize', clientCapabilities: params?.clientCapabilities });
       result = { protocolVersion: 1, agentCapabilities: { loadSession: true, promptCapabilities: {} }, authMethods: [] };
       break;
     case 'session/new':
@@ -132,13 +135,26 @@ async function handle({ id, method, params }) {
 }
 
 readline.createInterface({ input: process.stdin }).on('line', (line) => {
-  const message = JSON.parse(line);
+  let message;
+  try {
+    message = JSON.parse(line);
+  } catch {
+    log({ event: 'ignored', line: line.slice(0, 200) });
+    return;
+  }
+  if (message === null || typeof message !== 'object') {
+    log({ event: 'ignored', line: line.slice(0, 200) });
+    return;
+  }
   if (message.method === 'session/cancel') {
     log({ event: 'cancel', sessionId: message.params?.sessionId });
     cancelled = true;
     wake?.();
   } else if (message.method) {
-    handle(message);
+    handle(message).catch((err) => {
+      log({ event: 'error', method: message.method, error: String(err?.message ?? err) });
+      if ('id' in message) send({ id: message.id, error: { code: -32603, message: String(err?.message ?? err) } });
+    });
   } else if (waiting.has(message.id)) {
     const resolve = waiting.get(message.id);
     waiting.delete(message.id);

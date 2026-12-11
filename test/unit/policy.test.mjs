@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
-import { checkPath, decidePermission, fsRead, fsWrite } from '../../src/agent/policy.mjs';
+import { checkPath, decidePermission } from '../../src/agent/policy.mjs';
 import { tmpDir } from '../helpers.mjs';
 
 // A workdir with a site in it, next to a directory the agent must not reach.
@@ -138,67 +138,4 @@ test('decidePermission picks options by kind, with fallbacks', () => {
   assert.deepEqual(decidePermission(denied([]), w), { outcome: { outcome: 'cancelled' } });
   assert.deepEqual(decidePermission({}, w), { outcome: { outcome: 'cancelled' } });
   assert.deepEqual(decidePermission(null, w), { outcome: { outcome: 'cancelled' } });
-});
-
-test('fsRead reads inside the workdir only', () => {
-  const { w, outside } = setup();
-  fs.writeFileSync(path.join(w, 'lines.txt'), 'one\ntwo\nthree\nfour\n');
-  assert.deepEqual(fsRead({ path: 'index.html' }, w), { content: '<h1>hi</h1>\n' });
-  assert.deepEqual(fsRead({ path: path.join(w, 'lines.txt') }, w), { content: 'one\ntwo\nthree\nfour\n' });
-  assert.deepEqual(fsRead({ path: 'lines.txt', line: 2, limit: 2 }, w), { content: 'two\nthree\n' });
-  assert.deepEqual(fsRead({ path: 'lines.txt', line: 3 }, w), { content: 'three\nfour\n' });
-  assert.deepEqual(fsRead({ path: 'lines.txt', limit: 1 }, w), { content: 'one\n' });
-  assert.deepEqual(fsRead({ path: 'lines.txt', line: null, limit: null }, w), { content: 'one\ntwo\nthree\nfour\n' });
-  assert.deepEqual(fsRead({ path: 'lines.txt', line: 9 }, w), { content: '' });
-  assert.throws(() => fsRead({ path: 'lines.txt', line: -1 }, w), /invalid line/);
-  assert.throws(() => fsRead({ path: 'lines.txt', limit: 'x' }, w), /invalid limit/);
-  assert.throws(() => fsRead({ path: '../outside/secret.txt' }, w), /not allowed/);
-  assert.throws(() => fsRead({ path: path.join(outside, 'secret.txt') }, w), /not allowed/);
-  assert.throws(() => fsRead({ path: '.git/config' }, w), /not allowed/);
-  assert.throws(() => fsRead({}, w), /not allowed/);
-  assert.throws(() => fsRead({ path: 'missing.html' }, w), /ENOENT/);
-  assert.throws(() => fsRead({ path: 'img' }, w), /not a file/);
-});
-
-test('fsRead refuses files over 10 MiB', () => {
-  const { w } = setup();
-  fs.writeFileSync(path.join(w, 'big.bin'), Buffer.alloc(10 * 1024 * 1024 + 1));
-  assert.throws(() => fsRead({ path: 'big.bin' }, w), /too large/);
-  fs.writeFileSync(path.join(w, 'edge.bin'), Buffer.alloc(10 * 1024 * 1024, 'a'));
-  assert.equal(fsRead({ path: 'edge.bin' }, w).content.length, 10 * 1024 * 1024);
-});
-
-test('fsWrite writes inside the workdir, creating directories', () => {
-  const { w, outside } = setup();
-  assert.equal(fsWrite({ path: 'index.html', content: 'new' }, w), null);
-  assert.equal(fs.readFileSync(path.join(w, 'index.html'), 'utf8'), 'new');
-  assert.equal(fsWrite({ path: path.join(w, 'a/b/c.html'), content: 'deep' }, w), null);
-  assert.equal(fs.readFileSync(path.join(w, 'a/b/c.html'), 'utf8'), 'deep');
-  assert.deepEqual(fs.readdirSync(w).sort(), ['.git', 'a', 'img', 'index.html'], 'no temporary files left');
-  assert.throws(() => fsWrite({ path: '../outside/x.txt', content: 'x' }, w), /not allowed/);
-  assert.throws(() => fsWrite({ path: '.git/config', content: 'x' }, w), /not allowed/);
-  assert.throws(() => fsWrite({ path: '.new/x', content: 'x' }, w), /not allowed/);
-  assert.ok(!fs.existsSync(path.join(w, '.new')));
-  assert.throws(() => fsWrite({ path: 'a/../../outside/y.txt', content: 'x' }, w), /not allowed/);
-  assert.throws(() => fsWrite({ path: 'x.txt', content: 5 }, w), /content/);
-  assert.throws(() => fsWrite({ path: 'img', content: 'x' }, w), /directory/);
-  assert.deepEqual(fs.readdirSync(outside), ['secret.txt']);
-});
-
-test('fsWrite keeps the mode of an existing file and never writes through a link', () => {
-  const { w, outside } = setup();
-  fs.chmodSync(path.join(w, 'index.html'), 0o755);
-  fsWrite({ path: 'index.html', content: 'x' }, w);
-  assert.equal(fs.statSync(path.join(w, 'index.html')).mode & 0o777, 0o755);
-
-  fs.writeFileSync(path.join(w, 'real.txt'), 'original');
-  fs.symlinkSync(path.join(w, 'real.txt'), path.join(w, 'link.txt'));
-  fsWrite({ path: 'link.txt', content: 'changed' }, w);
-  assert.equal(fs.readFileSync(path.join(w, 'real.txt'), 'utf8'), 'original');
-  assert.equal(fs.readFileSync(path.join(w, 'link.txt'), 'utf8'), 'changed');
-  assert.ok(!fs.lstatSync(path.join(w, 'link.txt')).isSymbolicLink());
-
-  fs.symlinkSync(path.join(outside, 'secret.txt'), path.join(w, 'steal.txt'));
-  assert.throws(() => fsWrite({ path: 'steal.txt', content: 'pwned' }, w), /not allowed/);
-  assert.equal(fs.readFileSync(path.join(outside, 'secret.txt'), 'utf8'), 'secret');
 });

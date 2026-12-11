@@ -6,8 +6,9 @@
 // `vibe-acp` 3.2.2 (see the Task 9 report for its answers):
 //
 //   initialize (client -> agent)
-//     params   { protocolVersion: 1, clientCapabilities: { fs: { readTextFile,
-//                writeTextFile }, terminal: false }, clientInfo? }
+//     params   { protocolVersion: 1, clientCapabilities: { fs: {
+//                readTextFile: false, writeTextFile: false }, terminal: false },
+//                clientInfo? }
 //     result   { protocolVersion, agentCapabilities: { loadSession,
 //                promptCapabilities, ... }, authMethods, agentInfo }
 //   session/new     params { cwd, mcpServers: [] }  result { sessionId, ... }
@@ -27,10 +28,15 @@
 //                reject_once | reject_always }] }
 //     result   { outcome: { outcome: 'selected', optionId } }
 //              or { outcome: { outcome: 'cancelled' } }
-//   fs/read_text_file   (agent -> client) params { sessionId, path, line?
-//                       (1-based), limit? (lines) }  result { content }
-//   fs/write_text_file  (agent -> client) params { sessionId, path, content }
-//                       result null (the schema allows an empty object too)
+//   fs/read_text_file, fs/write_text_file (agent -> client): NOT served. The
+//     client advertises clientCapabilities { fs: { readTextFile: false,
+//     writeTextFile: false }, terminal: false } and answers any such request
+//     with -32601 (no handler). Serving them would run file access as the
+//     server's uid on paths the agent controls: the agent owns its workdir and
+//     can swap a symlink between a path check and the access, reaching files
+//     outside it (spec section 9: the agent cannot read the server's files).
+//     The agent edits with its own tools, under its own uid; the permission
+//     policy (policy.mjs) still gates every tool call it asks about.
 //
 // Framing: lines end in "\n" ("\r\n" tolerated); a line over 16 MiB closes the
 // connection; a line that is not JSON is ignored (logged once). Our own
@@ -88,7 +94,12 @@ export class AcpConnection {
     const id = this.#nextId++;
     return new Promise((resolve, reject) => {
       this.#pending.set(id, { resolve, reject });
-      this.#send({ jsonrpc: '2.0', id, method, params });
+      try {
+        this.#send({ jsonrpc: '2.0', id, method, params });
+      } catch (err) {
+        this.#pending.delete(id);
+        reject(err);
+      }
     });
   }
 
@@ -104,7 +115,7 @@ export class AcpConnection {
 
   #send(message) {
     if (this.#isClosed) return;
-    this.#writable.write(`${JSON.stringify(message)}\n`);
+    this.#writable.write(`${typeof message === 'string' ? message : JSON.stringify(message)}\n`);
   }
 
   #shutdown(err) {
@@ -179,14 +190,15 @@ export class AcpConnection {
   }
 
   async #serve({ id, method, params }) {
-    let reply;
+    let line;
     try {
       if (!this.#onRequest) throw methodNotFound(method);
-      reply = { result: (await this.#onRequest(method, params)) ?? null };
+      const result = (await this.#onRequest(method, params)) ?? null;
+      line = JSON.stringify({ jsonrpc: '2.0', id, result });
     } catch (err) {
       const code = Number.isInteger(err?.code) ? err.code : -32603;
-      reply = { error: { code, message: String(err?.message ?? err) } };
+      line = JSON.stringify({ jsonrpc: '2.0', id, error: { code, message: String(err?.message ?? err) } });
     }
-    this.#send({ jsonrpc: '2.0', id, ...reply });
+    this.#send(line);
   }
 }

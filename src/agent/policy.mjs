@@ -2,13 +2,17 @@
 // calls it may run. The agent's workdir is a copy of the site, so this keeps
 // it inside that copy; the server still compares the copy with the original
 // afterwards, and the OS user and the vendor config sit behind this.
-import crypto from 'node:crypto';
+//
+// There is deliberately no fs/read_text_file or fs/write_text_file server
+// here: the client does not advertise them (see acp.mjs). The server's uid
+// would do the file access, and the agent owns the workdir, so it could swap a
+// symlink between checkPath and the access (check-then-use) and read or write
+// outside as the server. The agent edits with its own tools, under its own uid.
 import fs from 'node:fs';
 import path from 'node:path';
 
 const ALLOWED_KINDS = new Set(['read', 'edit', 'search', 'think']);
 const NEEDS_LOCATION = new Set(['read', 'edit']);
-const MAX_READ_BYTES = 10 * 1024 * 1024;
 
 const isInside = (root, p) => p === root || p.startsWith(root + path.sep);
 const escapes = (rel) => rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel);
@@ -87,60 +91,4 @@ export function decidePermission(params, workdir) {
   const chosen = allow || pickOption(options, 'reject_once', 'reject_always');
   if (!chosen) return { outcome: { outcome: 'cancelled' } };
   return { outcome: { outcome: 'selected', optionId: chosen.optionId } };
-}
-
-const invalid = (message) => Object.assign(new Error(message), { code: -32602 });
-
-function allowedPath(workdir, p) {
-  const target = checkPath(workdir, p);
-  if (!target) throw invalid('path not allowed');
-  return target;
-}
-
-const countOrNull = (value, name) => {
-  if (value == null) return null;
-  if (!Number.isInteger(value) || value < 0) throw invalid(`invalid ${name}`);
-  return value;
-};
-
-// fs/read_text_file
-export function fsRead(params, workdir) {
-  const target = allowedPath(workdir, params?.path);
-  const line = countOrNull(params.line, 'line');
-  const limit = countOrNull(params.limit, 'limit');
-  const stat = fs.statSync(target);
-  if (!stat.isFile()) throw new Error('not a file');
-  if (stat.size > MAX_READ_BYTES) throw new Error('file too large (over 10 MiB)');
-  let content = fs.readFileSync(target, 'utf8');
-  if (line !== null || limit !== null) {
-    const lines = content.split(/(?<=\n)/);
-    const from = Math.max((line ?? 1) - 1, 0);
-    content = lines.slice(from, limit === null ? undefined : from + limit).join('');
-  }
-  return { content };
-}
-
-// fs/write_text_file. Writes a temporary file next to the target and renames
-// it over, so a symlink at the target is replaced and never written through.
-export function fsWrite(params, workdir) {
-  const target = allowedPath(workdir, params?.path);
-  if (typeof params.content !== 'string') throw invalid('content must be a string');
-  fs.mkdirSync(path.dirname(target), { recursive: true });
-  let mode = 0o644;
-  try {
-    const existing = fs.lstatSync(target);
-    if (existing.isDirectory()) throw new Error('is a directory');
-    if (existing.isFile()) mode = existing.mode & 0o777;
-  } catch (err) {
-    if (err.code !== 'ENOENT') throw err;
-  }
-  const temp = path.join(path.dirname(target), `.pagepolish-${crypto.randomBytes(6).toString('hex')}.tmp`);
-  try {
-    fs.writeFileSync(temp, params.content, { flag: 'wx', mode });
-    fs.renameSync(temp, target);
-  } catch (err) {
-    fs.rmSync(temp, { force: true });
-    throw err;
-  }
-  return null;
 }
