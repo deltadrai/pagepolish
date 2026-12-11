@@ -132,6 +132,11 @@ export async function ensureClone(site) {
     await git(['clone', '--branch', site.branch, site.url, site.repoDir], site.root);
   }
   fs.mkdirSync(site.worktreesDir, { recursive: true });
+  // Nobody reads this clone's reflogs, and every sync's `reset` would add a
+  // line to HEAD's, even when nothing moved: unbounded growth (found by the
+  // soak). git keeps appending to a reflog that exists, so remove those too.
+  await git(['config', 'core.logAllRefUpdates', 'false'], site.repoDir);
+  fs.rmSync(path.join(site.repoDir, '.git', 'logs'), { recursive: true, force: true });
   await git(['worktree', 'prune'], site.repoDir);
 }
 

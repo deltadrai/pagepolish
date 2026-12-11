@@ -222,6 +222,26 @@ test('syncLive resets a live clone that is ahead of origin and follows a force-p
   assert.equal(fs.readFileSync(path.join(site.repoDir, 'pages/index.html'), 'utf8'), '<h1>rewritten</h1>\n');
 });
 
+test('syncing a live clone that has not changed writes nothing to disk', async () => {
+  const { site } = await siteFixture('push');
+  const size = () => {
+    let bytes = 0;
+    const walk = (dir) => {
+      for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+        const abs = path.join(dir, e.name);
+        if (e.isDirectory()) walk(abs);
+        else if (!['FETCH_HEAD', 'index'].includes(e.name)) bytes += fs.statSync(abs).size;
+      }
+    };
+    walk(site.repoDir);
+    return bytes;
+  };
+  await syncLive(site);
+  const before = size();
+  for (let i = 0; i < 3; i++) await syncLive(site);
+  assert.equal(size(), before); // a reflog line per sync would show here
+});
+
 test('restoreWorktree rebuilds a lost worktree from origin/review/<id>, else from the default branch', async () => {
   const { remote, site, review } = await siteFixture('push');
   await git(['push', 'origin', `${review.branch}:${review.branch}`], site.repoDir);

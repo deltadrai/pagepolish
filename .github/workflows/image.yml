@@ -38,6 +38,10 @@ jobs:
         env:
           VIBE_ACP_BIN: ${{ runner.temp }}/vibe/bin/vibe-acp
           PAGEPOLISH_UNSAFE_SAME_USER: "1"
+      - name: Soak test (nothing grows while serving, caching and flushing)
+        run: node test/soak.mjs
+        env:
+          SOAK_SECONDS: "180"
 
   image:
     needs: test
