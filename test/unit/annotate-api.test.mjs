@@ -144,6 +144,21 @@ test('API: the requests Annotate 1.6.0 makes, end to end', async (t) => {
   assert.equal(unreplied.status, 200);
   assert.deepEqual((await unreplied.json()).comment.replies, []);
 
+  // Any commenter may resolve a colleague's thread (and nothing else of it).
+  const latest = (await (await call(app, ben, 'GET', commentsUrl())).json()).comments[0];
+  const resolvedByBen = await call(app, ben, 'PUT', url, { body: { ...body, status: 'resolved', resolved: true, updatedAt: latest.updatedAt } });
+  assert.equal(resolvedByBen.status, 200);
+  const afterResolve = (await resolvedByBen.json()).comment;
+  assert.equal(afterResolve.resolved, true);
+  assert.equal(afterResolve.text, 'Preis fehlt');
+  assert.deepEqual((await (await call(app, anna, 'GET', `${url}/activity`)).json()).events.at(-1).by, { id: 'ben', name: 'Ben' });
+  const benEdits = await call(app, ben, 'PUT', url, { body: { ...body, text: 'mine now', status: 'resolved', updatedAt: afterResolve.updatedAt } });
+  assert.equal(benEdits.status, 403);
+  assert.equal((await benEdits.json()).error, 'not_owner');
+  const tooLong = await call(app, ben, 'POST', `${url}/replies`, { body: { id: 'r2', text: 'x'.repeat(5001) } });
+  assert.equal(tooLong.status, 400);
+  assert.equal((await tooLong.json()).error, 'reply_too_long');
+
   assert.equal((await call(app, ben, 'DELETE', url)).status, 403);
   const deleted = await call(app, anna, 'DELETE', url, { headers: { 'Idempotency-Key': 'k4' } });
   assert.equal(deleted.status, 204);

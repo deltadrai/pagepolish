@@ -14,8 +14,9 @@ const STATUSES = new Set(['open', 'in_progress', 'resolved', 'wont_fix']);
 const CLOSED = new Set(['resolved', 'wont_fix']);
 // What the client may set; everything else is the server's.
 const CLIENT_FIELDS = ['schema', 'page', 'url', 'type', 'text', 'color', 'anchor', 'geom', 'visibility', 'assignee', 'assignedAt', 'editedAt'];
+// Only the author or an editor changes these; any commenter may resolve or reopen.
+const OWNER_FIELDS = ['type', 'text', 'color', 'anchor', 'geom', 'assignee'];
 const MAX_EVENTS = 100;
-const MAX_REPLIES = 500; // Annotate 1.6.0 drops a comment with more
 const TOMBSTONES = '.deleted.json';
 const PAGEPOLISH = { id: 'pagepolish', name: 'pagepolish' };
 
@@ -51,6 +52,70 @@ function pageFile(page) {
   return Buffer.byteLength(encoded) <= 200 ? `${encoded}.json` : `~${sha1(page)}.json`;
 }
 
+// ---- Annotate 1.6.0's gate ----
+// A record its isValidComment() refuses is dropped by every client (and taken
+// for deleted), so nothing that fails it is ever stored. Same limits as
+// annotate.js: MAX_COMMENT_TEXT, MAX_REPLY_TEXT, MAX_REPLIES, VALID_TYPES,
+// GEOM_KINDS, isValidAnchor, isValidGeom, isValidReply.
+const MAX_TEXT = 5000;
+const MAX_REPLIES = 500;
+const TYPES = new Set(['highlight', 'shape', 'pin', 'pen', 'note', 'block']);
+const GEOM_KINDS = { shape: ['rect', 'circle'], pin: ['pin'], pen: ['pen'], block: ['block'] };
+const finite = (v) => typeof v === 'number' && Number.isFinite(v);
+
+const validAnchor = (a) => isObject(a) && typeof a.exact === 'string' && a.exact.trim() !== '' && a.exact.length <= 1000000
+  && typeof a.prefix === 'string' && typeof a.suffix === 'string';
+
+function validGeom(g) {
+  if (!isObject(g) || typeof g.kind !== 'string') return false;
+  if (g.kind === 'pin') return finite(g.x) && finite(g.y);
+  if (g.kind === 'rect' || g.kind === 'circle') return finite(g.x) && finite(g.y) && finite(g.w) && finite(g.h);
+  if (g.kind === 'pen') {
+    return Array.isArray(g.points) && g.points.length >= 2 && g.points.length <= 10000
+      && g.points.every((p) => Array.isArray(p) && p.length === 2 && finite(p[0]) && finite(p[1]));
+  }
+  if (g.kind === 'block') return typeof g.selector === 'string' && g.selector.trim() !== '' && g.selector.length < 4096;
+  return false;
+}
+
+function geomMatchesType(type, g) {
+  if (type === 'highlight' || type === 'note') return g === null || g === undefined;
+  return Boolean(isObject(g) && GEOM_KINDS[type]?.includes(g.kind));
+}
+
+const validReply = (r) => isObject(r) && typeof r.id === 'string' && r.id.length < 128 && typeof r.author === 'string'
+  && typeof r.text === 'string' && r.text.length <= MAX_TEXT && typeof r.createdAt === 'string';
+
+// Why Annotate would refuse the record, or null.
+function annotateProblem(c) {
+  if (typeof c.id !== 'string' || !c.id || c.id.length > 128) return 'invalid_id';
+  if (!TYPES.has(c.type)) return 'invalid_type';
+  if (typeof c.author !== 'string') return 'invalid_author';
+  if (typeof c.text !== 'string') return 'invalid_text';
+  if (c.text.length > MAX_TEXT) return 'text_too_long';
+  if (typeof c.color !== 'string') return 'invalid_color';
+  if ((c.anchor !== null && c.anchor !== undefined) || c.type === 'highlight') {
+    if (!validAnchor(c.anchor)) return 'invalid_anchor';
+  }
+  if (!geomMatchesType(c.type, c.geom) || (c.geom !== null && c.geom !== undefined && !validGeom(c.geom))) return 'invalid_geom';
+  if (!Array.isArray(c.replies) || c.replies.length > MAX_REPLIES) return 'too_many_replies';
+  if (!c.replies.every(validReply)) return 'invalid_reply';
+  return null;
+}
+
+const checkRecord = (c) => {
+  const problem = annotateProblem(c);
+  check(!problem, 400, problem);
+};
+
+// Clipped to Annotate's limit, marked, never splitting a surrogate pair.
+function clip(text) {
+  if (text.length <= MAX_TEXT) return text;
+  let end = MAX_TEXT - 1;
+  if (/[\ud800-\udbff]/.test(text[end - 1])) end--;
+  return `${text.slice(0, end)}…`;
+}
+
 const mayChange = (user, comment) => Boolean(user.roles?.edit) || comment.authorId === user.id;
 const by = (user) => ({ id: user.id, name: user.name });
 
@@ -63,8 +128,9 @@ export class Comments {
   #index = new Map(); // scope -> Map(id -> page), built on first use
   #lastStamp = 0;
 
-  constructor(state) {
+  constructor(state, { log = (m) => console.error(`[comments] ${m}`) } = {}) {
     this.state = state;
+    this.log = log;
   }
 
   // ---- storage ----
@@ -173,16 +239,25 @@ export class Comments {
         replies: [], createdAt: at, updatedAt: at,
         pagepolish: { sentIn: null, events: [{ at, by: by(user), kind: 'created' }] },
       };
+      checkRecord(comment);
       this.#write(scope, body.page, [...this.#read(scope, body.page), comment]);
       return { status: 201, comment };
     }
 
     const { page, list, i, comment: stored } = found;
-    check(mayChange(user, stored), 403, 'not_owner');
     check(body.page === page, 400, 'page_mismatch');
+    // Stale before owner: a colleague resolving from an old copy gets the
+    // current one back and resends just the status.
     if (!(Date.parse(body.updatedAt) >= Date.parse(stored.updatedAt))) return { status: 409, comment: stored };
+    // Anyone who may comment resolves or reopens; everything else is the
+    // author's or an editor's. Other fields from a colleague are ignored.
+    const owner = mayChange(user, stored);
+    if (!owner) {
+      const unchanged = OWNER_FIELDS.every((k) => !Object.hasOwn(incoming, k) || same(incoming[k] ?? null, stored[k] ?? null));
+      check(unchanged, 403, 'not_owner');
+    }
 
-    const next = { ...stored, ...incoming, status, resolved };
+    const next = owner ? { ...stored, ...incoming, status, resolved } : { ...stored, status, resolved };
     const statusChanged = status !== (stored.status ?? (stored.resolved ? 'resolved' : 'open'));
     if (!statusChanged && same(next, stored)) return { status: 200, comment: stored };
     const at = this.#stamp(stored.updatedAt);
@@ -195,6 +270,7 @@ export class Comments {
       addEvent(next, { at, by: by(user), kind: 'status', from: stored.status ?? 'open', to: status });
     }
     if (!same(stored.assignee ?? null, next.assignee ?? null)) addEvent(next, { at, by: by(user), kind: 'assigned', to: next.assignee ?? null });
+    checkRecord(next);
     list[i] = next;
     this.#write(scope, page, list);
     return { status: 200, comment: next };
@@ -221,9 +297,10 @@ export class Comments {
     check(isObject(body), 400, 'invalid_reply');
     checkId(body.id, 'invalid_reply');
     check(typeof body.text === 'string', 400, 'invalid_reply');
+    check(body.text.length <= MAX_TEXT, 400, 'reply_too_long');
     const { page, list, i, comment } = this.#existing(scope, id);
     if (comment.replies.some((r) => r.id === body.id)) return comment; // a retry
-    check(comment.replies.length < MAX_REPLIES, 422, 'too_many_replies');
+    check(comment.replies.length < MAX_REPLIES, 400, 'too_many_replies');
     const at = this.#stamp(comment.updatedAt);
     comment.replies.push({ id: body.id, author: user.name, authorId: user.id, text: body.text, createdAt: at, editedAt: null });
     comment.updatedAt = at;
@@ -308,9 +385,14 @@ export class Comments {
     if (!found) return null;
     const { page, list, i, comment } = found;
     const at = this.#stamp(comment.updatedAt);
-    const replyId = `pp${crypto.randomBytes(9).toString('base64url')}`;
-    comment.replies.push({ id: replyId, author: PAGEPOLISH.name, authorId: PAGEPOLISH.id, text, createdAt: at, editedAt: null });
-    addEvent(comment, { at, by: PAGEPOLISH, kind: 'answered', replyId });
+    if (comment.replies.length < MAX_REPLIES) {
+      const replyId = `pp${crypto.randomBytes(9).toString('base64url')}`;
+      comment.replies.push({ id: replyId, author: PAGEPOLISH.name, authorId: PAGEPOLISH.id, text: clip(text), createdAt: at, editedAt: null });
+      addEvent(comment, { at, by: PAGEPOLISH, kind: 'answered', replyId });
+    } else {
+      // Annotate would hide a thread with more replies, for everyone.
+      this.log(`answer to ${scope}/${id} not added: the thread has ${MAX_REPLIES} replies`);
+    }
     if (resolve && !comment.resolved) {
       addEvent(comment, { at, by: PAGEPOLISH, kind: 'status', from: comment.status ?? 'open', to: 'resolved' });
       Object.assign(comment, { status: 'resolved', resolved: true, resolvedBy: PAGEPOLISH.id, resolvedAt: at });

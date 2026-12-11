@@ -92,6 +92,122 @@ test('only the author or an editor changes a comment; it never moves to another 
     (e) => e instanceof CommentError && e.status === 400);
 });
 
+// Annotate 1.6.0's isValidComment (annotate.js), restated: a record that
+// fails it is dropped by every client.
+function annotateAccepts(c) {
+  const finite = (v) => typeof v === 'number' && Number.isFinite(v);
+  const anchorOk = (a) => !!a && typeof a === 'object' && typeof a.exact === 'string' && !!a.exact.trim()
+    && a.exact.length <= 1000000 && typeof a.prefix === 'string' && typeof a.suffix === 'string';
+  const geomOk = (g) => {
+    if (!g || typeof g !== 'object' || typeof g.kind !== 'string') return false;
+    if (g.kind === 'pin') return finite(g.x) && finite(g.y);
+    if (g.kind === 'rect' || g.kind === 'circle') return finite(g.x) && finite(g.y) && finite(g.w) && finite(g.h);
+    if (g.kind === 'pen') return Array.isArray(g.points) && g.points.length >= 2 && g.points.length <= 10000 && g.points.every((p) => Array.isArray(p) && p.length === 2 && finite(p[0]) && finite(p[1]));
+    if (g.kind === 'block') return typeof g.selector === 'string' && g.selector.trim().length > 0 && g.selector.length < 4096;
+    return false;
+  };
+  const kinds = { shape: { rect: 1, circle: 1 }, pin: { pin: 1 }, pen: { pen: 1 }, block: { block: 1 } };
+  const geomMatches = (type, g) => (type === 'highlight' || type === 'note' ? g === null || g === undefined : !!(g && kinds[type] && g.kind && kinds[type][g.kind] === 1));
+  const replyOk = (r) => r && typeof r.id === 'string' && r.id.length < 128 && typeof r.author === 'string'
+    && typeof r.text === 'string' && r.text.length <= 5000 && typeof r.createdAt === 'string';
+  if (!c || typeof c !== 'object') return false;
+  if (typeof c.id !== 'string' || !c.id || c.id.length > 128) return false;
+  if (!['highlight', 'shape', 'pin', 'pen', 'note', 'block'].includes(c.type)) return false;
+  if (typeof c.author !== 'string' || typeof c.text !== 'string' || c.text.length > 5000) return false;
+  if (typeof c.color !== 'string') return false;
+  if (c.anchor !== null && c.anchor !== undefined && !anchorOk(c.anchor)) return false;
+  if (c.type === 'highlight' && !anchorOk(c.anchor)) return false;
+  if (!geomMatches(c.type, c.geom)) return false;
+  if (c.geom !== null && c.geom !== undefined && !geomOk(c.geom)) return false;
+  return Array.isArray(c.replies) && c.replies.length <= 500 && c.replies.every(replyOk);
+}
+
+test('any commenter resolves or reopens; only the author or an editor edits', () => {
+  const { comments } = store();
+  const { comment } = comments.put(SCOPE, 'c1', draft('c1'), anna);
+  const { status, comment: resolved } = comments.put(SCOPE, 'c1', { ...draft('c1'), status: 'resolved', resolved: true, updatedAt: comment.updatedAt }, ben);
+  assert.equal(status, 200);
+  assert.equal(resolved.resolved, true);
+  assert.equal(resolved.resolvedBy, 'ben');
+  assert.equal(resolved.author, 'Anna');
+  assert.deepEqual(comments.activity(SCOPE, 'c1').at(-1), { at: resolved.updatedAt, by: { id: 'ben', name: 'Ben' }, kind: 'status', from: 'open', to: 'resolved' });
+  // Fields that are not content (url, visibility…) from a colleague are ignored.
+  const reopened = comments.put(SCOPE, 'c1', { ...draft('c1'), url: 'http://elsewhere/', visibility: 'private', status: 'open', updatedAt: resolved.updatedAt }, ben).comment;
+  assert.equal(reopened.resolved, false);
+  assert.equal(reopened.url, comment.url);
+  assert.equal(reopened.visibility, 'shared');
+  // Content stays the author's, also together with a status change.
+  for (const change of [{ text: 'ben was here' }, { color: '#0ea5e9' }, { text: 'x', status: 'resolved', resolved: true },
+    { type: 'highlight', anchor: { exact: 'Preis', prefix: '', suffix: '' } }]) {
+    assert.throws(() => comments.put(SCOPE, 'c1', { ...draft('c1'), ...change, updatedAt: reopened.updatedAt }, ben),
+      (e) => e.status === 403 && e.code === 'not_owner', JSON.stringify(change));
+  }
+  // From an old copy a colleague gets the current record (409), not a refusal.
+  assert.equal(comments.put(SCOPE, 'c1', { ...draft('c1'), status: 'resolved', updatedAt: comment.updatedAt }, ben).status, 409);
+  assert.equal(comments.remove(SCOPE, 'c1', ben), 403);
+});
+
+test('records Annotate would refuse are never stored', () => {
+  const logs = [];
+  const { comments, state } = store();
+  const fresh = new Comments(state, { log: (m) => logs.push(m) });
+  const refused = [
+    [{ text: 'x'.repeat(5001) }, 'text_too_long'],
+    [{ text: 7 }, 'invalid_text'],
+    [{ type: 'bogus' }, 'invalid_type'],
+    [{ color: 7 }, 'invalid_color'],
+    [{ type: 'highlight', anchor: null }, 'invalid_anchor'],
+    [{ anchor: { exact: ' ', prefix: '', suffix: '' } }, 'invalid_anchor'],
+    [{ type: 'pin', geom: null }, 'invalid_geom'],
+    [{ type: 'pin', geom: { kind: 'rect', x: 1, y: 2, w: 3, h: 4 } }, 'invalid_geom'],
+    [{ type: 'shape', geom: { kind: 'rect', x: 1, y: 2, w: 3, h: 'wide' } }, 'invalid_geom'],
+    [{ geom: { kind: 'pin', x: 1, y: 2 } }, 'invalid_geom'],
+  ];
+  for (const [change, code] of refused) {
+    assert.throws(() => fresh.put(SCOPE, 'c1', draft('c1', change), anna), (e) => e.status === 400 && e.code === code, JSON.stringify(change));
+  }
+  assert.deepEqual(fresh.list(SCOPE, PAGE).comments, []);
+
+  // Each type Annotate makes, as it makes it.
+  const kinds = [
+    ['note', null, null], ['highlight', { exact: 'Preis', prefix: 'der ', suffix: ' fehlt' }, null],
+    ['shape', null, { kind: 'circle', x: 1, y: 2, w: 3, h: 4 }], ['pin', null, { kind: 'pin', x: 0.5, y: 0.25 }],
+    ['pen', null, { kind: 'pen', points: [[0, 0], [1, 1]] }], ['block', null, { kind: 'block', selector: 'main > p' }],
+  ];
+  for (const [type, anchor, geom] of kinds) fresh.put(SCOPE, `k-${type}`, draft(`k-${type}`, { type, anchor, geom }), anna);
+  // An edit that would break the record is refused too.
+  const pin = fresh.list(SCOPE, PAGE).comments.find((c) => c.id === 'k-pin');
+  assert.throws(() => fresh.put(SCOPE, 'k-pin', { ...draft('k-pin', { type: 'pin', geom: null }), updatedAt: pin.updatedAt }, anna), (e) => e.code === 'invalid_geom');
+
+  assert.throws(() => fresh.addReply(SCOPE, 'k-note', { id: 'r0', text: 'x'.repeat(5001) }, ben), (e) => e.status === 400 && e.code === 'reply_too_long');
+  fresh.addReply(SCOPE, 'k-note', { id: 'r0', text: 'x'.repeat(5000) }, ben);
+  for (let i = 1; i < 500; i++) fresh.addReply(SCOPE, 'k-note', { id: `r${i}`, text: 'x' }, ben);
+  assert.throws(() => fresh.addReply(SCOPE, 'k-note', { id: 'r500', text: 'one too many' }, ben), (e) => e.status === 400 && e.code === 'too_many_replies');
+  // The agent's answer to a full thread is left out (and logged); a resolve still happens.
+  const full = fresh.answer(SCOPE, 'k-note', 'Done.', { resolve: true });
+  assert.equal(full.replies.length, 500);
+  assert.equal(full.resolved, true);
+  assert.equal(logs.length, 1);
+  assert.match(logs[0], /k-note/);
+
+  const stored = fresh.list(SCOPE, PAGE).comments;
+  assert.equal(stored.length, kinds.length);
+  for (const c of stored) assert.equal(annotateAccepts(c), true, c.id);
+});
+
+test('the agent\'s answer is clipped to what Annotate accepts', () => {
+  const { comments } = store();
+  comments.put(SCOPE, 'c1', draft('c1'), anna);
+  const long = comments.answer(SCOPE, 'c1', 'a'.repeat(6000), { resolve: false }).replies.at(-1).text;
+  assert.equal(long.length, 5000);
+  assert.ok(long.endsWith('…'));
+  // A surrogate pair at the cut is not split.
+  const emoji = comments.answer(SCOPE, 'c1', `${'a'.repeat(4998)}😀${'b'.repeat(10)}`, { resolve: false }).replies.at(-1).text;
+  assert.equal(emoji, `${'a'.repeat(4998)}…`);
+  assert.equal(comments.answer(SCOPE, 'c1', 'short', { resolve: false }).replies.at(-1).text, 'short');
+  for (const c of comments.list(SCOPE, PAGE).comments) assert.equal(annotateAccepts(c), true);
+});
+
 test('resolving is recorded with the session user', () => {
   const { comments } = store();
   const { comment } = comments.put(SCOPE, 'c1', draft('c1'), anna);
