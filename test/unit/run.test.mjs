@@ -75,6 +75,32 @@ test('runAgent: the agent edits with its own tools, client fs and execute are re
   ]);
 });
 
+test('runAgent tool-less: every permission request is rejected, even inside the workdir', async () => {
+  const { workdir, home, runDir } = setup();
+  const { agent, events } = fake([
+    { permission: { kind: 'read', path: 'index.html' } },
+    { permission: { kind: 'think' } },
+    { permission: { kind: 'edit', path: 'index.html' } },
+    { say: 'ok' },
+  ]);
+  const result = await runAgent({ agent, workdir, prompt: 'x', sessionId: null, runDir, home, uid: null, gid: null, tools: 'none' });
+  assert.equal(result.error, null);
+  assert.equal(result.text, 'ok');
+  assert.deepEqual(events().filter((e) => e.event === 'permission').map((p) => p.outcome), [
+    { outcome: 'selected', optionId: 'reject' }, { outcome: 'selected', optionId: 'reject' }, { outcome: 'selected', optionId: 'reject' },
+  ]);
+});
+
+test('runAgent: a command given for the run replaces agent.command', async () => {
+  const { workdir, home, runDir } = setup();
+  const { agent } = fake([{ say: 'ok' }]);
+  const command = agent.command;
+  agent.command = ['/nonexistent/pagepolish-agent'];
+  const result = await runAgent({ agent, workdir, prompt: 'x', sessionId: null, runDir, home, uid: null, gid: null, command });
+  assert.equal(result.error, null);
+  assert.equal(result.text, 'ok');
+});
+
 test('runAgent writes prompt, transcript, stderr and result into a private run dir', async () => {
   const { workdir, home, runDir } = setup();
   const { agent } = fake([{ permission: { kind: 'execute', path: 'index.html' } }, { write: ['index.html', 'x'] }, { say: 'ok' }]);

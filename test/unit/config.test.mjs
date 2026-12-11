@@ -219,6 +219,34 @@ test('parseSettings validates [agent]', () => {
     { command: ['a', 'b'], env: [], timeLimit: 60 });
 });
 
+test('parseSettings: [review] defaults', () => {
+  assert.deepEqual(parseSettings(ROLES).review, { command: null, policy: '', folder: 'refuse', timeLimit: 300 });
+  assert.deepEqual(parseSettings(`${ROLES}[review]\n`).review, { command: null, policy: '', folder: 'refuse', timeLimit: 300 });
+});
+
+test('parseSettings reads [review]', () => {
+  const s = parseSettings(`${ROLES}[review]\ncommand = ["claude-acp", "--x"]\npolicy = "Links to youtube.com are fine."\nfolder = "warn"\ntime_limit = 60\n`);
+  assert.deepEqual(s.review, { command: ['claude-acp', '--x'], policy: 'Links to youtube.com are fine.', folder: 'warn', timeLimit: 60 });
+  assert.equal(parseSettings(`${ROLES}[review]\nfolder = "off"\n`).review.folder, 'off');
+  assert.equal(parseSettings(`${ROLES}[review]\npolicy = "${'x'.repeat(4000)}"\n`).review.policy.length, 4000);
+});
+
+test('parseSettings validates [review], naming the key', () => {
+  throwsConfig(() => parseSettings(`review = 1\n${ROLES}`), '[review]');
+  for (const command of ['[]', '"claude-acp"', '[1]', '[""]']) {
+    throwsConfig(() => parseSettings(`${ROLES}[review]\ncommand = ${command}\n`), 'review.command');
+  }
+  for (const policy of ['1', '["a"]', `"${'x'.repeat(4001)}"`]) {
+    throwsConfig(() => parseSettings(`${ROLES}[review]\npolicy = ${policy}\n`), 'review.policy');
+  }
+  for (const folder of ['"yes"', '""', 'true', '"Refuse"']) {
+    throwsConfig(() => parseSettings(`${ROLES}[review]\nfolder = ${folder}\n`), 'review.folder');
+  }
+  for (const t of ['0', '-1', '"300"', '1.5']) {
+    throwsConfig(() => parseSettings(`${ROLES}[review]\ntime_limit = ${t}\n`), 'review.time_limit');
+  }
+});
+
 test('parseSettings turns TOML syntax errors into ConfigError and ignores unknown keys', () => {
   throwsConfig(() => parseSettings('[roles\nedit = ["w"]'), 'pagepolish.toml');
   const s = parseSettings(`${ROLES}future = 1\n[limits]\nx = 2\n${site('colour = "red"\n')}`);

@@ -177,6 +177,33 @@ function parseAgent(doc) {
   return { command, env, timeLimit };
 }
 
+const POLICY_MAX = 4000;
+const REVIEW_FOLDER = ['refuse', 'warn', 'off'];
+
+// The reviewer agent (src/agent/review.mjs): its command (default: the
+// editing agent's), the administrator's policy and what folder edits do with
+// its refusal.
+function parseReview(doc) {
+  const raw = table(doc, 'review');
+  const command = raw.command ?? null;
+  if (command !== null && (!isStringList(command) || !command.length || command.some((x) => !x))) {
+    throw new ConfigError('pagepolish.toml: review.command must be a non-empty list of non-empty strings');
+  }
+  const policy = raw.policy ?? '';
+  if (typeof policy !== 'string' || policy.length > POLICY_MAX) {
+    throw new ConfigError(`pagepolish.toml: review.policy must be a string of at most ${POLICY_MAX} characters`);
+  }
+  const folder = raw.folder ?? 'refuse';
+  if (!REVIEW_FOLDER.includes(folder)) {
+    throw new ConfigError(`pagepolish.toml: review.folder must be "refuse", "warn" or "off" (got ${JSON.stringify(folder)})`);
+  }
+  const timeLimit = raw.time_limit ?? 300;
+  if (!Number.isSafeInteger(timeLimit) || timeLimit < 1) {
+    throw new ConfigError('pagepolish.toml: review.time_limit must be a positive integer (seconds)');
+  }
+  return { command, policy, folder, timeLimit };
+}
+
 export function parseSettings(text) {
   let doc;
   try {
@@ -184,5 +211,5 @@ export function parseSettings(text) {
   } catch (err) {
     throw new ConfigError(`pagepolish.toml: syntax error: ${err.message}`);
   }
-  return { roles: parseRoles(doc), sites: parseSites(doc), folder: parseFolder(doc), agent: parseAgent(doc) };
+  return { roles: parseRoles(doc), sites: parseSites(doc), folder: parseFolder(doc), agent: parseAgent(doc), review: parseReview(doc) };
 }

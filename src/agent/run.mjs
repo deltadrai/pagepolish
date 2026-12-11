@@ -18,7 +18,7 @@ import { StringDecoder } from 'node:string_decoder';
 import { Writable } from 'node:stream';
 import { prepareWorkdir } from '../workdir.mjs';
 import { AcpConnection, methodNotFound, RpcError } from './acp.mjs';
-import { decidePermission } from './policy.mjs';
+import { decidePermission, rejectPermission } from './policy.mjs';
 
 // Passed through when set, besides HOME and the names in [agent].env.
 const PASSED_ENV = [
@@ -136,11 +136,14 @@ export async function sweepUser(uid, { list = listProcesses, kill = killPid, wai
   }
 }
 
-// Runs one prompt turn of `agent.command` in `workdir`. Never throws for the
-// agent's failures: they come back as `error` with stopReason "error".
-// `processes` is for tests: { separate, sweep } override whether the round
-// counts as run under another uid and the sweep that follows it.
-export async function runAgent({ agent, workdir, prompt, sessionId = null, runDir, home, uid = null, gid = null, graceSeconds = 30, processes = {} }) {
+// Runs one prompt turn of `command` (default `agent.command`) in `workdir`.
+// Never throws for the agent's failures: they come back as `error` with
+// stopReason "error". `tools`: 'policy' lets the permission policy decide,
+// 'none' rejects every tool call. `processes` is for tests: { separate, sweep }
+// override whether the round counts as run under another uid and the sweep
+// that follows it.
+export async function runAgent({ agent, workdir, prompt, sessionId = null, runDir, home, uid = null, gid = null, graceSeconds = 30, tools = 'policy', command = agent.command, processes = {} }) {
+  if (tools !== 'policy' && tools !== 'none') throw new Error(`unknown tools mode: ${JSON.stringify(tools)}`);
   const { separate = uid !== null && uid !== process.getuid(), sweep = sweepUser } = processes;
   const startedAt = new Date().toISOString();
   fs.mkdirSync(runDir, { recursive: true, mode: 0o700 });
@@ -181,7 +184,7 @@ export async function runAgent({ agent, workdir, prompt, sessionId = null, runDi
 
     let child;
     try {
-      child = spawn('/bin/sh', ['-c', 'umask 0007 && exec "$0" "$@"', ...agent.command], {
+      child = spawn('/bin/sh', ['-c', 'umask 0007 && exec "$0" "$@"', ...command], {
         cwd: workdir,
         env: agentEnv(agent.env, home),
         stdio: ['pipe', 'pipe', 'pipe'],
@@ -236,7 +239,7 @@ export async function runAgent({ agent, workdir, prompt, sessionId = null, runDi
     const conn = new AcpConnection(child.stdout, toAgent, {
       log: note,
       onRequest: async (method, params) => {
-        if (method === 'session/request_permission') return decidePermission(params, workdir);
+        if (method === 'session/request_permission') return tools === 'none' ? rejectPermission(params) : decidePermission(params, workdir);
         throw methodNotFound(method);
       },
       onNotification: (method, params) => {
@@ -402,14 +405,16 @@ export function makeAgentRunner({ settings, ids, unsafeSameUser, home, workBase,
     prepare({ from, files }) {
       return outside('prepare') ?? prepareWorkdir({ base: workBase, from, files });
     },
-    run({ workdir, prompt, sessionId = null, runName }) {
+    // `command` and `timeLimit` replace [agent]'s for this run (the reviewer's).
+    run({ workdir, prompt, sessionId = null, runName, tools = 'policy', command = null, timeLimit = null }) {
       const refused = outside('run');
       if (refused) return refused;
       if (!ready) return Promise.reject(new Error('agent user not available'));
       if (typeof runName !== 'string' || !RUN_NAME.test(runName)) return Promise.reject(new Error(`invalid run name: ${JSON.stringify(runName)}`));
       if (!ids) log('UNSAFE: the agent runs as the server\'s own user (PAGEPOLISH_UNSAFE_SAME_USER); it can read the server\'s files and secrets');
+      const agent = { ...settings(), ...(command && { command }), ...(timeLimit && { timeLimit }) };
       return runAgent({
-        agent: settings(), workdir, prompt, sessionId, runDir: path.join(runsDir, runName), home, uid: ids?.uid ?? null, gid: ids?.gid ?? null,
+        agent, workdir, prompt, sessionId, runDir: path.join(runsDir, runName), home, uid: ids?.uid ?? null, gid: ids?.gid ?? null, tools,
       });
     },
     // Best-effort removal of a workdir made by prepare; never throws.

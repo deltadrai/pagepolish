@@ -6,6 +6,7 @@
 // and agent-home/.
 import http from 'node:http';
 import path from 'node:path';
+import { makeChangeReviewer } from './src/agent/review.mjs';
 import { checkAgentUser, makeAgentRunner } from './src/agent/run.mjs';
 import { Comments } from './src/comments.mjs';
 import { ConfigError, loadEnv, parseSettings } from './src/config.mjs';
@@ -92,9 +93,10 @@ const agent = makeAgentRunner({
   runsDir: path.join(serverDir, 'runs'),
   log,
 });
+const reviewer = makeChangeReviewer({ agent, settings: () => settings });
 
 const server = http.createServer(createHandler({
-  env, settings: () => settings, key, oidc, sites, state, comments: new Comments(state), webdav: () => webdav, agent,
+  env, settings: () => settings, key, oidc, sites, state, comments: new Comments(state), webdav: () => webdav, agent, reviewer,
 }));
 await new Promise((resolve, reject) => {
   server.once('error', reject);

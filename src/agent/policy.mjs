@@ -84,11 +84,15 @@ function toolCallAllowed(toolCall, workdir) {
   return (Array.isArray(content) ? content : []).every((c) => c?.type !== 'diff' || checkPath(workdir, c.path));
 }
 
+const optionsOf = (params) => (Array.isArray(params?.options) ? params.options : []);
+const answer = (chosen) => (chosen ? { outcome: { outcome: 'selected', optionId: chosen.optionId } } : { outcome: { outcome: 'cancelled' } });
+
 // The answer to a session/request_permission request.
 export function decidePermission(params, workdir) {
-  const options = Array.isArray(params?.options) ? params.options : [];
+  const options = optionsOf(params);
   const allow = toolCallAllowed(params?.toolCall, workdir) && pickOption(options, 'allow_once', 'allow_always');
-  const chosen = allow || pickOption(options, 'reject_once', 'reject_always');
-  if (!chosen) return { outcome: { outcome: 'cancelled' } };
-  return { outcome: { outcome: 'selected', optionId: chosen.optionId } };
+  return answer(allow || pickOption(options, 'reject_once', 'reject_always'));
 }
+
+// The answer when no tool may run at all, whatever is asked.
+export const rejectPermission = (params) => answer(pickOption(optionsOf(params), 'reject_once', 'reject_always'));
