@@ -246,7 +246,8 @@ name.
    stay open, and the bar says why.
 4. For each changed file the server first copies the original next to it as
    `<name>.YYYY-MM-DD-HHMM.<ext>` (server local time; UTC in the image unless
-   you set `TZ`), then writes the new content. If anyone changed a file
+   you set `TZ`; a second backup in the same minute gets `-2`, then `-3`,
+   before the extension), then writes the new content. If anyone changed a file
    meanwhile, nothing more is written, and files already written are restored
    from their backups.
 5. **Undo = rename the backup back** (in your file manager). Nextcloud's file
@@ -360,9 +361,10 @@ Read this before you give it to others.
   agent. Give it to the people you would let edit the sites.
 - **Folder pages go live at once.** Nobody sees a folder edit before it is
   published, so it is written only if two checks agree. First, a small fixed
-  check refuses added `<script>`, `<iframe>`, `<frame>`, `<object>`,
-  `<embed>`, `on...=` handlers and `javascript:` URLs, and any change to a
-  `.js` file. Second, the reviewer agent reads the diff and answers allow or
+  check, best effort and not a boundary (it parses no HTML), refuses added
+  `<script>`, `<iframe>`, `<frame>`, `<object>`, `<embed>`, `on...=` handlers
+  and `javascript:` URLs, changed or added scripts, and any change to a `.js`
+  file. Second, the reviewer agent reads the diff and answers allow or
   refuse (`[review] folder`, default `"refuse"`). On git sites a refusal is a
   warning on the round. The backup copy is the undo.
 - **The reviewer is a strong filter, not a guarantee.** It is an LLM, and the
@@ -428,11 +430,17 @@ env     = ["GEMINI_API_KEY"]
 ```
 
 Put `GEMINI_API_KEY` in the env file, build the image
-(`docker build -t my-pagepolish .`) and run that image.
+(`docker build -t my-pagepolish .`) and run that image. Keep the reviewer on
+Vibe, as described below, or it becomes Gemini on its own defaults.
 
 Claude Code works the same way through its ACP adapter: install
 `@agentclientprotocol/claude-agent-acp` (command `claude-agent-acp`, key
 `ANTHROPIC_API_KEY`).
+
+These two setups were checked against the agents' docs and `--help` output
+(the commands, the package names, the ACP flag). They have not been run end to
+end through pagepolish. Each agent needs its own approval configuration, see
+below: pagepolish can only decide the requests an agent sends it.
 
 Two things to check for any agent:
 
@@ -443,18 +451,33 @@ Two things to check for any agent:
   `/data/work/agent-home`. The reference image does this for Vibe in
   `agents/vibe/config.toml`, which you can use as a model. An agent that
   does not ask still runs inside the user and copy fences above.
-- **The reviewer.** `[review] command` defaults to the `[agent]` command. It
-  can point at a different agent, for example one from another vendor than
-  the editor:
+- **The reviewer.** `[review] command` defaults to the `[agent]` command, so
+  with the Gemini example above the reviewer would be Gemini too, running on
+  Gemini's own defaults, which pagepolish does not configure. When the editor
+  is another agent, keep the reviewer on Vibe and list its key as well:
 
   ```toml
+  [agent]
+  command = ["gemini", "--acp"]
+  env     = ["GEMINI_API_KEY", "MISTRAL_API_KEY"]
+
   [review]
   command = ["vibe-acp"]
   ```
 
-  The reviewer's home is seeded from `PAGEPOLISH_REVIEW_HOME_TEMPLATE`. That
-  template holds the Vibe configuration. If the reviewer is another agent,
-  point the variable at a directory with that agent's configuration.
+  There is one `env` list, `[agent].env`, and it serves both agents: the
+  reviewer gets exactly those variables, besides the ones every agent gets
+  (`PATH`, proxy variables and so on). Without `MISTRAL_API_KEY` in it, the
+  Vibe reviewer cannot start and every folder edit is refused. Both agents
+  then see each other's key, so use keys meant for this.
+
+  The reviewer's fresh home is seeded from
+  `PAGEPOLISH_REVIEW_HOME_TEMPLATE`. The server copies exactly one file from
+  it, `config.toml`, to `.vibe/config.toml` in the reviewer's home, and the
+  reviewer does not start if the file is missing. The template is therefore
+  Vibe's configuration only. It cannot configure another agent. A reviewer
+  that is not Vibe runs on that agent's own defaults and the permission policy
+  of pagepolish, which refuses every tool request it sends.
 
 ## Development
 
