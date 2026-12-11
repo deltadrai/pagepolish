@@ -56,6 +56,29 @@ function decodeIdToken(idToken) {
 
 const str = (v) => (typeof v === 'string' && v ? v : undefined);
 
+const LOOPBACK = new Set(['127.0.0.1', '[::1]', 'localhost']);
+
+function parseUrl(value, what) {
+  try {
+    return new URL(value);
+  } catch {
+    throw new Error(`OIDC discovery: ${what} is not a valid URL`);
+  }
+}
+
+// The unsigned ID token and the client secret are only safe over TLS. Plain
+// http is tolerated for a provider on this very machine (tests, local dev).
+function requireSecureTransport(issuer, endpoints) {
+  const loopbackIssuer = issuer.protocol === 'http:' && LOOPBACK.has(issuer.hostname);
+  if (issuer.protocol !== 'https:' && !loopbackIssuer) throw new Error('OIDC discovery: the issuer must use https');
+  for (const [what, url] of Object.entries(endpoints)) {
+    if (loopbackIssuer ? !LOOPBACK.has(url.hostname) : url.protocol !== 'https:') {
+      throw new Error(`OIDC discovery: ${what} must use https${loopbackIssuer ? ' on the loopback host' : ''}`);
+    }
+    if (url.protocol !== 'https:' && url.protocol !== 'http:') throw new Error(`OIDC discovery: ${what} must use https`);
+  }
+}
+
 export class Oidc {
   #issuer;
   #clientId;
@@ -79,6 +102,8 @@ export class Oidc {
   }
 
   async discover() {
+    const issuerUrl = parseUrl(this.#issuer, 'issuer');
+    requireSecureTransport(issuerUrl, {});
     const url = `${trimSlash(this.#issuer)}/.well-known/openid-configuration`;
     const doc = await fetchJson(url, { headers: { accept: 'application/json' } }, 'OIDC discovery');
     if (typeof doc?.issuer !== 'string' || trimSlash(doc.issuer) !== trimSlash(this.#issuer)) {
@@ -87,6 +112,10 @@ export class Oidc {
     for (const field of ['authorization_endpoint', 'token_endpoint']) {
       if (!str(doc[field])) throw new Error(`OIDC discovery: ${field} is missing`);
     }
+    requireSecureTransport(issuerUrl, {
+      authorization_endpoint: parseUrl(doc.authorization_endpoint, 'authorization_endpoint'),
+      token_endpoint: parseUrl(doc.token_endpoint, 'token_endpoint'),
+    });
     this.#endpoints = { authorize: doc.authorization_endpoint, token: doc.token_endpoint };
   }
 

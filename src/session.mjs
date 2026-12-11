@@ -35,8 +35,10 @@ export function unseal(value, key, now = Date.now()) {
     const parts = value.split('.');
     if (parts.length !== 2) return null;
     const [body, tag] = parts;
-    const given = Buffer.from(tag, 'base64url');
-    const expected = mac(key, body);
+    // Compare the canonical encoding: decoding a tag first would let spare
+    // bits and invalid characters through.
+    const expected = Buffer.from(mac(key, body).toString('base64url'));
+    const given = Buffer.from(tag);
     if (given.length !== expected.length || !crypto.timingSafeEqual(given, expected)) return null;
     const payload = JSON.parse(Buffer.from(body, 'base64url').toString('utf8'));
     if (payload === null || typeof payload !== 'object' || Array.isArray(payload)) return null;

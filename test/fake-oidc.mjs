@@ -19,11 +19,11 @@ function readBody(req) {
 
 // Options: port; clientId, clientSecret, groupsClaim (defaults below);
 // discoveryIssuer (advertise a different issuer); omitFromDiscovery (field
-// names to leave out). setClaims() merges extra or overriding claims into the
+// names to leave out); discoveryOverrides (fields to replace). setClaims() merges extra or overriding claims into the
 // next ID tokens (use it to break iss, aud, exp or nonce).
 export async function startFakeOidc({
   port = 0, clientId = 'test-client', clientSecret = 'test-secret', groupsClaim = 'groups',
-  discoveryIssuer, omitFromDiscovery = [],
+  discoveryIssuer, omitFromDiscovery = [], discoveryOverrides = {},
 } = {}) {
   let user = { sub: 'anna', name: 'Anna', email: 'anna@example.com', groups: [] };
   let claims = {};
@@ -85,6 +85,7 @@ export async function startFakeOidc({
         response_types_supported: ['code'],
         code_challenge_methods_supported: ['S256'],
       };
+      Object.assign(doc, discoveryOverrides);
       for (const field of omitFromDiscovery) delete doc[field];
       res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(doc));
     } else if (req.method === 'GET' && url.pathname === '/authorize') {

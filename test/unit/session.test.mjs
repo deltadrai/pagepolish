@@ -100,3 +100,21 @@ test('clearSessionCookie expires the cookie', () => {
   for (const a of ['Max-Age=0', 'HttpOnly', 'SameSite=Lax', 'Path=/', 'Secure']) assert.ok(c.split('; ').includes(a), a);
   assert.ok(!clearSessionCookie(false).split('; ').includes('Secure'));
 });
+
+test('a MAC tag only verifies in its canonical encoding', () => {
+  const key = crypto.randomBytes(32);
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+  for (let i = 0; i < 300; i += 1) {
+    const v = seal({ n: i, exp: 2000 }, key);
+    assert.ok(unseal(v, key, 1000));
+    assert.equal(unseal(`${v}!`, key, 1000), null);
+    assert.equal(unseal(`${v}=`, key, 1000), null);
+    assert.equal(unseal(`${v}A`, key, 1000), null);
+    // every other final character decodes to the same bytes for some of
+    // these, so none may be accepted
+    for (const c of alphabet) {
+      if (c !== v.at(-1)) assert.equal(unseal(v.slice(0, -1) + c, key, 1000), null, `${v} -> ${c}`);
+    }
+    assert.equal(unseal(`${v.slice(0, -2)}xx`, key, 1000) === null, !v.endsWith('xx'));
+  }
+});

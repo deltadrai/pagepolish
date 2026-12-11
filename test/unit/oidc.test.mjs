@@ -224,3 +224,46 @@ test('startLogin before discover is an error', () => {
   const client = new Oidc({ issuer: 'http://x', clientId: 'c', clientSecret: 's', redirectUri: REDIRECT, groupsClaim: 'groups', key: crypto.randomBytes(32) });
   assert.throws(() => client.startLogin('/'), /discover/);
 });
+
+const mkClient = (issuer) => new Oidc({ issuer, clientId: 'c', clientSecret: 's', redirectUri: REDIRECT, groupsClaim: 'groups', key: crypto.randomBytes(32) });
+
+// One mock per test (stacked mocks do not restore cleanly); `doc` can be changed between calls.
+function stubDiscovery(t, issuer, doc) {
+  const state = { doc };
+  t.mock.method(globalThis, 'fetch', async () => new Response(JSON.stringify({ issuer, ...state.doc }), { status: 200 }));
+  return state;
+}
+
+test('discover requires https endpoints for an https issuer', async (t) => {
+  const issuer = 'https://idp.example.org';
+  const good = { authorization_endpoint: `${issuer}/authorize`, token_endpoint: `${issuer}/token` };
+  const stub = stubDiscovery(t, issuer, good);
+  await mkClient(issuer).discover();
+  for (const bad of [
+    { token_endpoint: `http://idp.example.org/token` },
+    { token_endpoint: `http://127.0.0.1/token` },
+    { authorization_endpoint: `http://idp.example.org/authorize` },
+    { token_endpoint: 'not a url' },
+    { token_endpoint: 'ftp://idp.example.org/token' },
+  ]) {
+    stub.doc = { ...good, ...bad };
+    await assert.rejects(mkClient(issuer).discover(), /https|valid URL/, JSON.stringify(bad));
+  }
+});
+
+test('discover rejects a non-loopback http issuer and a malformed issuer without a request', async (t) => {
+  const fetchMock = t.mock.method(globalThis, 'fetch', async () => { throw new Error('must not be called'); });
+  await assert.rejects(mkClient('http://idp.example.org').discover(), /https/);
+  await assert.rejects(mkClient('http://127.0.0.1.example.org').discover(), /https/);
+  await assert.rejects(mkClient('idp.example.org').discover(), /valid URL/);
+  assert.equal(fetchMock.mock.callCount(), 0);
+});
+
+test('a loopback http issuer may only name loopback endpoints', async (t) => {
+  const evil = await startFakeOidc({ discoveryOverrides: { token_endpoint: 'https://idp.example.org/token' } });
+  t.after(() => evil.close());
+  await assert.rejects(mkClient(evil.issuer).discover(), /loopback/);
+  const ok = await startFakeOidc({});
+  t.after(() => ok.close());
+  await mkClient(ok.issuer).discover();
+});
