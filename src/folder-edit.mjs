@@ -334,8 +334,10 @@ export class FolderEdits {
   }
 
   // Writes each file over the version that was read. On the first refusal or
-  // error, the files written so far get their original back; null when all
-  // was written, else { status, message }.
+  // error, the files written so far get their original back, and on an error
+  // other than 412 the failing file too (the server may have written it
+  // before the answer was lost). Null when all was written, else
+  // { status, message }.
   async #write(webdav, files, originals, after) {
     const written = [];
     for (const rel of files) {
@@ -346,7 +348,7 @@ export class FolderEdits {
         const conflict = error instanceof PreconditionFailed;
         if (!conflict) this.log(`writing ${rel} failed: ${error.message}`);
         const lost = [];
-        for (const done of written) {
+        for (const done of conflict ? written : [...written, rel]) {
           try {
             await webdav.put(done, originals.get(done).body, null, { force: true });
           } catch (e) {
@@ -354,10 +356,16 @@ export class FolderEdits {
             lost.push(done);
           }
         }
-        const note = lost.length ? ` ${listed(lost)} could not be put back; the backup is next to it.` : '';
+        const what = conflict ? `${rel} was changed in the folder meanwhile` : `Writing ${rel} to the folder failed`;
+        if (lost.length) {
+          return {
+            status: conflict ? 'conflict' : 'failed',
+            message: `${what}, and ${listed(lost)} could not be put back: the edit may be partly written; the backup is next to it.`,
+          };
+        }
         return conflict
-          ? { status: 'conflict', message: `${rel} was changed in the folder meanwhile, so the edit was not written. Send again to retry.${note}` }
-          : { status: 'failed', message: `Writing ${rel} to the folder failed, so the edit was not written.${note}` };
+          ? { status: 'conflict', message: `${what}, so the edit was not written. Send again to retry.` }
+          : { status: 'failed', message: `${what}, so the edit was not written.` };
       }
     }
     return null;

@@ -267,6 +267,41 @@ test('a file changed in the folder meanwhile → conflict, the other file restor
   untouched(app);
 });
 
+// A write that fails other than with 412 may have been carried out (the
+// answer lost after the server wrote): that file gets its original back too.
+test('a failed write: the files written and the failing one are put back', async (t) => {
+  const { app, edits, fake, dav } = await setup(t);
+  fake.setScript([{ local: [PAGE, EDITED] }, { local: ['team x/style.css', 'h1 { color: red; }'] }, say('## t1\nok')]);
+  app.dav.failOnce({ method: 'PUT', rel: 'team x/style.css', status: 500, apply: true });
+  edits.send(anna, PAGE);
+  const job = await finished(edits);
+  assert.equal(job.status, 'failed');
+  assert.equal(job.message, 'Writing team x/style.css to the folder failed, so the edit was not written.');
+  assert.equal(dav(PAGE), ORIGINAL);
+  assert.equal(dav('team x/style.css'), CSS);
+  const puts = app.dav.requests.filter((r) => r.method === 'PUT');
+  assert.deepEqual(puts.map((r) => [r.path.endsWith('style.css') ? 'css' : 'page', r.headers['if-match'] ?? null, r.status]), [
+    ['page', sha1(ORIGINAL), 204], ['css', sha1(CSS), 500], ['page', null, 204], ['css', null, 204],
+  ]);
+  untouched(app);
+});
+
+test('a failed write whose restore fails says the edit may be partly written', async (t) => {
+  const { app, edits, fake, dav, logs } = await setup(t);
+  fake.setScript([{ local: [PAGE, EDITED] }, { local: ['team x/style.css', 'h1 { color: red; }'] }, say('## t1\nok')]);
+  app.dav.failOnce({ method: 'PUT', rel: 'team x/style.css', status: 500, apply: true });
+  app.dav.failOnce({ method: 'PUT', rel: 'team x/style.css', status: 503 });
+  edits.send(anna, PAGE);
+  const job = await finished(edits);
+  assert.equal(job.status, 'failed');
+  assert.equal(job.message, 'Writing team x/style.css to the folder failed, and team x/style.css could not be put back: '
+    + 'the edit may be partly written; the backup is next to it.');
+  assert.equal(dav(PAGE), ORIGINAL);
+  assert.equal(dav('team x/style.css'), 'h1 { color: red; }');
+  assert.equal(dav('team x/style.2026-12-11-1051.css'), CSS);
+  assert.ok(logs.some((m) => /putting back team x\/style\.css failed/.test(m)));
+});
+
 test('a backup name that is taken gets -2', async (t) => {
   const { app, edits, dav } = await setup(t, { steps: [{ local: [PAGE, EDITED] }, say('## t1\nok')] });
   fs.writeFileSync(path.join(app.dav.root, BACKUP), 'an older backup');

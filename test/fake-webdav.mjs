@@ -3,8 +3,9 @@
 // joining is exercised). It enforces what Nextcloud does for the calls
 // pagepolish makes: strong ETags (the quoted sha1 of the content), If-Match,
 // If-None-Match and Overwrite. A directory answers GET with 501, as sabre does.
-// Tests may change files in `root` directly. Every request is recorded, and
-// setFailure(503) makes the server fail them all.
+// Tests may change files in `root` directly. Every request is recorded,
+// setFailure(503) makes the server fail them all, and failOnce(...) fails
+// the next request of one kind on one file.
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -45,9 +46,12 @@ export async function startFakeWebdav({ root, user = 'pages-bot', password = 'da
   const expected = `Basic ${Buffer.from(`${user}:${password}`).toString('base64')}`;
   const requests = [];
   let failure = null;
+  const once = [];
 
   async function handle(req, res, entry) {
+    let forced = null;
     const reply = (status, headers = {}, body) => {
+      if (forced) [status, headers, body] = [forced, {}, undefined];
       entry.status = status;
       res.writeHead(status, headers);
       res.end(body);
@@ -57,6 +61,12 @@ export async function startFakeWebdav({ root, user = 'pages-bot', password = 'da
     if (req.headers.authorization !== expected) return reply(401, { 'WWW-Authenticate': 'Basic realm="dav"' });
     const file = localPath(root, req.url.split('?', 1)[0]);
     if (!file) return reply(404);
+    const armed = once.findIndex((f) => f.method === req.method && f.file === file);
+    if (armed !== -1) {
+      const [{ status, apply }] = once.splice(armed, 1);
+      if (!apply) return reply(status);
+      forced = status;
+    }
     const stat = statOrNull(file);
     const isFile = Boolean(stat?.isFile());
     const etag = isFile ? etagOf(fs.readFileSync(file)) : null;
@@ -104,6 +114,10 @@ export async function startFakeWebdav({ root, user = 'pages-bot', password = 'da
     requests,
     // Answer every request with this status (null: back to normal).
     setFailure: (status) => { failure = status; },
+    // The next `method` request on `rel` (a path below root) gets `status`;
+    // with apply it is carried out first, as when the server acted and the
+    // answer was lost. Armed twice, it fails the next two.
+    failOnce: ({ method, rel, status, apply = false }) => { once.push({ method, file: path.join(root, ...rel.split('/')), status, apply }); },
     // The number of requests so far, by method: { GET: 2, PUT: 1 }.
     stats: () => requests.reduce((counts, r) => ({ ...counts, [r.method]: (counts[r.method] ?? 0) + 1 }), {}),
     close: () => new Promise((resolve) => { server.close(resolve); server.closeAllConnections(); }),
