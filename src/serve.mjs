@@ -31,8 +31,9 @@ const BAR_TAG = '<script src="/_pagepolish/bar.js" defer></script>';
 export const isHtml = (file) => ['.html', '.htm'].includes(path.extname(file).toLowerCase());
 
 // The file `rel` (slash-separated, relative) inside `root`, or null. Any dot
-// segment, empty segment or NUL, and any symlink leading out of the folder, is
-// refused. Directories are not files: the caller maps them to index.html.
+// segment, empty segment or NUL, and any symlink leading out of the folder or
+// to a dotfile or into a dot-directory in it (.env, .git), is refused.
+// Directories are not files: the caller maps them to index.html.
 export function resolveFile(root, rel) {
   const parts = rel.split('/');
   if (!rel || rel.includes('\0') || parts.some((p) => !p || p === '..' || p.startsWith('.'))) return null;
@@ -40,6 +41,7 @@ export function resolveFile(root, rel) {
     const realRoot = fs.realpathSync(root);
     const real = fs.realpathSync(path.join(root, rel));
     if (!real.startsWith(realRoot + path.sep) || !fs.statSync(real).isFile()) return null;
+    if (path.relative(realRoot, real).split(path.sep).some((p) => p.startsWith('.'))) return null;
     return real;
   } catch {
     return null;

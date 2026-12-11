@@ -62,6 +62,23 @@ test('resolveFile stays inside the site folder', () => {
   }
 });
 
+// A committed link that stays inside the folder but leads to a dotfile, or
+// into .git when the site's dir is the repository root, is refused too.
+test('resolveFile refuses links to dotfiles and dot-directories inside the folder', () => {
+  const root = tmpDir('site-');
+  fs.writeFileSync(path.join(root, '.env'), 'SECRET=1');
+  fs.mkdirSync(path.join(root, '.git'));
+  fs.writeFileSync(path.join(root, '.git', 'config'), '[remote]');
+  fs.mkdirSync(path.join(root, 'sub'));
+  fs.writeFileSync(path.join(root, 'sub', 'ok.html'), 'x');
+  fs.symlinkSync('.env', path.join(root, 'foo.html'));
+  fs.symlinkSync('.git', path.join(root, 'x'));
+  fs.symlinkSync('sub', path.join(root, 'fine'));
+
+  for (const bad of ['foo.html', 'x/config']) assert.equal(resolveFile(root, bad), null, bad);
+  assert.equal(resolveFile(root, 'fine/ok.html'), path.join(fs.realpathSync(root), 'sub', 'ok.html'));
+});
+
 test('TYPES covers the usual static site types', () => {
   assert.equal(TYPES['.svg'], 'image/svg+xml');
   assert.equal(TYPES['.html'], 'text/html; charset=utf-8');
