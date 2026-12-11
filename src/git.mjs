@@ -1,28 +1,78 @@
 // Git operations per site: the clone of the default branch (what is
 // published), review worktrees, and publishing a review. Each site has one
 // lock, so a sync, a worktree add and a publish never interleave.
+//
+// Every git process runs with a controlled environment: no prompts, no system
+// or user git config (so nothing of the host's credentials leaks in), the
+// configured author as identity, and, once configureGit() ran, a credential
+// helper that reads only the credentials file written from the environment.
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
-import { config } from './config.mjs';
+
+const state = {
+  author: { name: 'pagepolish', email: 'pagepolish@localhost' },
+  credentialsFile: null,
+};
+
+// Variables that would redirect git to another repository (e.g. when the
+// tests run inside a git hook).
+const REPO_VARS = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY', 'GIT_PREFIX', 'GIT_COMMON_DIR'];
+
+const shellQuote = (s) => `'${s.replaceAll("'", `'\\''`)}'`;
+
+// Writes <dataDir>/server/git-credentials (one https://user:token@host URL per
+// line, the format of git's "store" helper) and makes every later git() call
+// use it. `credentials` is the space-separated list from the environment.
+export function configureGit({ dataDir, credentials = '', author } = {}) {
+  if (author) state.author = { name: author.name, email: author.email };
+  if (dataDir === undefined) return;
+  const dir = path.join(path.resolve(dataDir), 'server');
+  fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, 'git-credentials');
+  const urls = credentials.split(/\s+/).filter(Boolean);
+  fs.writeFileSync(file, urls.map((u) => `${u}\n`).join(''), { mode: 0o600 });
+  fs.chmodSync(file, 0o600); // writeFile keeps the mode of an existing file
+  state.credentialsFile = file;
+}
 
 function gitEnv() {
-  const env = { ...process.env, GIT_TERMINAL_PROMPT: '0', LC_ALL: 'C' };
-  if (config.githubToken) {
-    // The token reaches git only through this helper, never a URL or a file.
-    env.GITHUB_TOKEN = config.githubToken;
-    env.GIT_CONFIG_COUNT = '1';
+  const env = {
+    ...process.env,
+    GIT_TERMINAL_PROMPT: '0',
+    LC_ALL: 'C',
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_CONFIG_GLOBAL: '/dev/null',
+    HOME: os.tmpdir(),
+    GIT_AUTHOR_NAME: state.author.name,
+    GIT_AUTHOR_EMAIL: state.author.email,
+    GIT_COMMITTER_NAME: state.author.name,
+    GIT_COMMITTER_EMAIL: state.author.email,
+  };
+  for (const name of REPO_VARS) delete env[name];
+  delete env.XDG_CONFIG_HOME;
+  if (state.credentialsFile) {
+    // The empty first value resets any helper list inherited from elsewhere.
+    env.GIT_CONFIG_COUNT = '2';
     env.GIT_CONFIG_KEY_0 = 'credential.helper';
-    env.GIT_CONFIG_VALUE_0 = '!f() { echo username=x-access-token; echo "password=$GITHUB_TOKEN"; }; f';
+    env.GIT_CONFIG_VALUE_0 = '';
+    env.GIT_CONFIG_KEY_1 = 'credential.helper';
+    env.GIT_CONFIG_VALUE_1 = `store --file=${shellQuote(state.credentialsFile)}`;
   }
   return env;
+}
+
+// URLs may carry credentials (https://user:token@host); they must not reach logs.
+export function redact(text) {
+  return String(text).replace(/([a-z][a-z0-9+.-]*:\/\/)[^/\s@]*@/gi, '$1***@');
 }
 
 export function git(args, cwd) {
   return new Promise((resolve, reject) => {
     execFile('git', args, { cwd, maxBuffer: 32 * 1024 * 1024, env: gitEnv(), timeout: 300_000 }, (error, stdout, stderr) => {
       if (error) {
-        error.message = `git ${args.join(' ')} failed: ${(stderr || error.message).trim()}`;
+        error.message = redact(`git ${args.join(' ')} failed: ${(stderr || error.message).trim()}`);
         reject(error);
       } else resolve(stdout);
     });
@@ -35,17 +85,16 @@ export function withLock(site, fn) {
   return run;
 }
 
-const identity = () => ['-c', `user.name=${config.gitAuthorName}`, '-c', `user.email=${config.gitAuthorEmail}`];
-
 export async function defaultBranch(url) {
-  const out = await git(['ls-remote', '--symref', url, 'HEAD'], config.dataDir);
+  const out = await git(['ls-remote', '--symref', url, 'HEAD']);
   const m = /^ref: refs\/heads\/(\S+)\s+HEAD/m.exec(out);
-  if (!m) throw new Error(`Cannot tell the default branch of ${url}`);
+  if (!m) throw new Error(`Cannot tell the default branch of ${redact(url)}`);
   return m[1];
 }
 
-export function findSiteDir(repoDir) {
-  return config.siteDirs.find((d) => {
+// The first of `dirs` that exists as a directory in the repository, or null.
+export function findSiteDir(repoDir, dirs) {
+  return dirs.find((d) => {
     try { return fs.statSync(path.join(repoDir, d)).isDirectory(); } catch { return false; }
   }) || null;
 }
@@ -108,12 +157,12 @@ export async function discardChanges(dir) {
 
 export async function commitAll(dir, message, authorName) {
   await git(['add', '-A'], dir);
-  await git([...identity(), 'commit', '-q', '--author', `${authorName} <${config.gitAuthorEmail}>`, '-m', message], dir);
+  await git(['commit', '-q', '--author', `${authorName} <${state.author.email}>`, '-m', message], dir);
   return (await git(['rev-parse', 'HEAD'], dir)).trim();
 }
 
 // The review's branch on origin is its staging state: pushed after every round,
-// so it is visible on GitHub and survives the server. It belongs to the review
+// so it is visible on the remote and survives the server. It belongs to the review
 // alone; the lease only refuses to overwrite a push made elsewhere.
 export function pushReviewBranch(site, review) {
   return withLock(site, () => git(['push', '--force-with-lease', 'origin', `${review.branch}:${review.branch}`], site.repoDir));
@@ -137,20 +186,21 @@ export function workingDiff(dir) {
 }
 
 // Rebase the review onto the latest default branch and push. With
-// ACCEPT_TARGET=push the live clone is fast-forwarded too, so the mirror that
-// follows publishes exactly what was pushed.
+// site.publish = 'push' the default branch is pushed and the live clone is
+// fast-forwarded too, so the mirror that follows publishes exactly what was
+// pushed; with 'branch' only review/<id> is pushed.
 export function publishReview(site, review) {
   return withLock(site, async () => {
     await git(['fetch', '--prune', 'origin', site.branch], site.repoDir);
     try {
-      await git([...identity(), 'rebase', `origin/${site.branch}`], review.worktree);
+      await git(['rebase', `origin/${site.branch}`], review.worktree);
     } catch {
       await git(['rebase', '--abort'], review.worktree).catch(() => {});
-      const conflict = new Error(`Die Überarbeitung passt nicht mehr auf ${site.branch}: dieselben Stellen wurden inzwischen anders geändert. Bitte verwerfen und das Feedback erneut senden.`);
+      const conflict = new Error(`The revision no longer fits on ${site.branch}: the same places were changed differently in the meantime. Please discard it and send the feedback again.`);
       conflict.code = 'CONFLICT';
       throw conflict;
     }
-    if (config.acceptTarget === 'branch') {
+    if (site.publish === 'branch') {
       await git(['push', '--force-with-lease', 'origin', `${review.branch}:${review.branch}`], site.repoDir);
       return { pushed: review.branch, mirror: false };
     }

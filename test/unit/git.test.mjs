@@ -1,0 +1,130 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { addedLines, commitAll, configureGit, createWorktree, ensureClone, findSiteDir, git, publishReview, redact } from '../../src/git.mjs';
+import { bareRepo, gitHttpServer, sh, tmpDir } from '../helpers.mjs';
+
+const AUTHOR = { name: 'Pagepolish Bot', email: 'bot@example.com' };
+
+test('configureGit writes the credentials file, one URL per line, mode 0600', () => {
+  const dataDir = tmpDir('data-');
+  configureGit({ dataDir, credentials: 'https://u:t@git.example.com  https://v:s@other.example.org', author: AUTHOR });
+  const file = path.join(dataDir, 'server', 'git-credentials');
+  assert.equal(fs.readFileSync(file, 'utf8'), 'https://u:t@git.example.com\nhttps://v:s@other.example.org\n');
+  assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+  configureGit({ dataDir, credentials: '', author: AUTHOR });
+  assert.equal(fs.readFileSync(file, 'utf8'), '');
+  assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+});
+
+test('git ignores the host git config and never prompts', async () => {
+  const dir = tmpDir('home-');
+  const leaky = path.join(dir, 'gitconfig');
+  fs.writeFileSync(leaky, '[leak]\n\tkey = 1\n');
+  const saved = { HOME: process.env.HOME, GIT_CONFIG_GLOBAL: process.env.GIT_CONFIG_GLOBAL };
+  process.env.GIT_CONFIG_GLOBAL = leaky;
+  process.env.HOME = dir;
+  try {
+    await assert.rejects(git(['config', '--get', 'leak.key'], dir));
+    assert.equal((await git(['var', 'GIT_AUTHOR_IDENT'], dir)).startsWith(`${AUTHOR.name} <${AUTHOR.email}>`), true);
+    assert.equal((await git(['config', '--get-all', 'credential.helper'], dir).catch(() => '')).includes('leak'), false);
+  } finally {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k]; else process.env[k] = v;
+    }
+  }
+});
+
+test('redact hides credentials in URLs, also in git error messages', async () => {
+  assert.equal(redact('fatal: unable to access https://user:tok3n@git.example.com/x.git/'), 'fatal: unable to access https://***@git.example.com/x.git/');
+  assert.equal(redact('no urls here'), 'no urls here');
+  await assert.rejects(
+    git(['ls-remote', 'http://user:tok3n@127.0.0.1:1/x.git'], tmpDir('x-')),
+    (e) => /\*\*\*@127\.0\.0\.1/.test(e.message) && !e.message.includes('tok3n'),
+  );
+});
+
+test('findSiteDir returns the first listed directory that exists', () => {
+  const repo = tmpDir('repo-');
+  fs.mkdirSync(path.join(repo, 'site'));
+  fs.mkdirSync(path.join(repo, 'www'));
+  fs.writeFileSync(path.join(repo, 'pages'), 'a file, not a directory');
+  assert.equal(findSiteDir(repo, ['pages', 'page', 'site', 'www']), 'site');
+  assert.equal(findSiteDir(repo, ['docs']), null);
+  assert.equal(findSiteDir(repo, []), null);
+});
+
+test('addedLines keeps added lines and skips file headers', () => {
+  assert.deepEqual(addedLines('+++ b/x\n+one\n-two\n three\n+four'), ['+one', '+four']);
+});
+
+test('the http git server: clone and push, with and without credentials', async () => {
+  const root = tmpDir('srv-');
+  const remote = bareRepo('proj', { 'index.html': '<p>hi</p>\n' }, { root });
+  const server = await gitHttpServer(root);
+  const authed = await gitHttpServer(root, { auth: { user: 'u', password: 'secret' } });
+  try {
+    configureGit({ dataDir: tmpDir('data-'), credentials: '', author: AUTHOR });
+    const dir = path.join(tmpDir('clone-'), 'c');
+    await git(['clone', `${server.url}/proj.git`, dir]);
+    assert.equal(fs.readFileSync(path.join(dir, 'index.html'), 'utf8'), '<p>hi</p>\n');
+    fs.writeFileSync(path.join(dir, 'new.html'), 'new\n');
+    await commitAll(dir, 'add new', 'Reviewer');
+    await git(['push', 'origin', 'HEAD:main'], dir);
+    assert.match(sh('git', ['--git-dir', remote, 'log', '--format=%an|%cn|%s', '-1']), /^Reviewer\|Pagepolish Bot\|add new\n$/);
+
+    // With auth required, git fails without credentials and works with the file.
+    await assert.rejects(git(['ls-remote', `${authed.url}/proj.git`], dir), /failed/);
+    const origin = new URL(authed.url);
+    configureGit({ dataDir: tmpDir('data-'), credentials: `http://u:secret@${origin.host}`, author: AUTHOR });
+    assert.match(await git(['ls-remote', `${authed.url}/proj.git`], dir), /refs\/heads\/main/);
+    await git(['push', 'origin', 'HEAD:refs/heads/other'], dir);
+    configureGit({ dataDir: tmpDir('data-'), credentials: `http://u:wrong@${origin.host}`, author: AUTHOR });
+    await assert.rejects(git(['ls-remote', `${authed.url}/proj.git`], dir), /failed/);
+  } finally {
+    configureGit({ dataDir: tmpDir('data-'), credentials: '', author: AUTHOR });
+    await server.close();
+    await authed.close();
+  }
+});
+
+async function siteFixture(publish) {
+  const remote = bareRepo('site', { 'pages/index.html': '<h1>v1</h1>\n' });
+  const root = tmpDir('site-');
+  const site = { root, repoDir: path.join(root, 'repo'), worktreesDir: path.join(root, 'wt'), url: remote, branch: 'main', publish };
+  configureGit({ dataDir: tmpDir('data-'), credentials: '', author: AUTHOR });
+  await ensureClone(site);
+  const wt = await createWorktree(site, 'r1');
+  const review = { branch: wt.branch, worktree: wt.dir };
+  fs.writeFileSync(path.join(wt.dir, 'pages/index.html'), '<h1>v2</h1>\n');
+  await commitAll(wt.dir, 'polish', 'Agent');
+  return { remote, site, review };
+}
+
+test('publishReview with publish = "push" pushes the default branch and fast-forwards the clone', async () => {
+  const { remote, site, review } = await siteFixture('push');
+  const result = await publishReview(site, review);
+  assert.equal(result.pushed, 'main');
+  assert.equal(result.mirror, true);
+  assert.equal(sh('git', ['--git-dir', remote, 'show', 'main:pages/index.html']), '<h1>v2</h1>\n');
+  assert.equal(fs.readFileSync(path.join(site.repoDir, 'pages/index.html'), 'utf8'), '<h1>v2</h1>\n');
+});
+
+test('publishReview with publish = "branch" only pushes review/<id>', async () => {
+  const { remote, site, review } = await siteFixture('branch');
+  const result = await publishReview(site, review);
+  assert.deepEqual(result, { pushed: 'review/r1', mirror: false });
+  assert.equal(sh('git', ['--git-dir', remote, 'show', 'main:pages/index.html']), '<h1>v1</h1>\n');
+  assert.equal(sh('git', ['--git-dir', remote, 'show', 'review/r1:pages/index.html']), '<h1>v2</h1>\n');
+});
+
+test('publishReview reports a conflict in English', async () => {
+  const { remote, site, review } = await siteFixture('push');
+  const other = path.join(tmpDir('other-'), 'o');
+  sh('git', ['clone', '-q', remote, other]);
+  fs.writeFileSync(path.join(other, 'pages/index.html'), '<h1>elsewhere</h1>\n');
+  sh('git', ['commit', '-qam', 'elsewhere'], other);
+  sh('git', ['push', '-q', 'origin', 'HEAD'], other);
+  await assert.rejects(publishReview(site, review), (e) => e.code === 'CONFLICT' && /no longer fits on main/.test(e.message));
+});
