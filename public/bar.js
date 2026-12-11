@@ -68,7 +68,7 @@
   var me = null, timer = 0, leaving = false, annotating = false, acting = false, problem = '', notice = '';
   var seenBusy = false; // this page has seen the agent at work on it
   // The round this page was opened past the warnings of (?ack=<n>), as the server reads it.
-  var ACK = (function (m) { return m ? Number(m[1]) : 0; })(/[?&]ack=([1-9][0-9]{0,5})(?:&|$)/.exec(location.search));
+  var ACK = (function (ack) { return /^[1-9][0-9]{0,5}$/.test(ack) ? Number(ack) : 0; })(new URLSearchParams(location.search).get('ack') || '');
   var diffOpen = false, diffText = null;
   try {
     notice = sessionStorage.getItem(NOTICE_KEY) || '';
