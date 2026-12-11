@@ -443,6 +443,7 @@ async function barGates() {
   await barShows(who, '.status', /revising/);
   me = finished([]);
   check(await until(async () => loads.length === 2, 10_000), 'bar alone: a round without warnings reloads the preview');
+  await barShows(who, '.status', /Preview ready$/); // the reloaded page's bar: the reload is over
 
   // A finished folder edit with a reviewer warning ([review] folder = "warn").
   const message = 'Published. Backup: p.2026-12-11-1051.html. reviewer: adds a form';
