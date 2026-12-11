@@ -101,3 +101,12 @@ export function sessionCookie(user, key, { secure, hours }) {
 export function clearSessionCookie(secure) {
   return buildCookie(SESSION_COOKIE, '', { secure, maxAge: 0, path: '/' });
 }
+
+// Whether the request carries `Authorization: Bearer <token>` (timing-safe).
+export function bearerMatches(req, token) {
+  const bearer = /^Bearer (.+)$/.exec(req.headers.authorization ?? '');
+  if (!bearer || typeof token !== 'string') return false;
+  const a = Buffer.from(bearer[1]);
+  const b = Buffer.from(token);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}

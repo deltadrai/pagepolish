@@ -4,6 +4,7 @@
 // session.key, git-credentials.
 import http from 'node:http';
 import path from 'node:path';
+import { Comments } from './src/comments.mjs';
 import { ConfigError, loadEnv, parseSettings } from './src/config.mjs';
 import { configureGit } from './src/git.mjs';
 import { createHandler } from './src/http.mjs';
@@ -74,7 +75,9 @@ const makeWebdav = (folder) => folder && new WebDav({
 const folderKey = (folder) => folder && `${folder.webdav}\n${folder.user}`;
 let webdav = makeWebdav(settings.folder);
 
-const server = http.createServer(createHandler({ env, settings: () => settings, key, oidc, sites, state, webdav: () => webdav }));
+const server = http.createServer(createHandler({
+  env, settings: () => settings, key, oidc, sites, state, comments: new Comments(state), webdav: () => webdav,
+}));
 await new Promise((resolve, reject) => {
   server.once('error', reject);
   server.listen(env.port, env.host, resolve);

@@ -3,17 +3,20 @@
 //   /_pagepolish/login|callback   OIDC sign-in
 //   /_pagepolish/logout           POST
 //   /_pagepolish/api/…            JSON API (401 without a session)
+//   /_pagepolish/api/v1/annotate/reviews/<scope>/…   Annotate's comment sync
 //   /                             the sites the user may view
 //   /<site>/<path>                the live site, with the bar injected
 //   any other path                the WebDAV folder, if one is configured
 import crypto from 'node:crypto';
 import path from 'node:path';
+import { handleAnnotate } from './annotate-api.mjs';
 import { clearLoginCookie } from './oidc.mjs';
 import { BASE_HEADERS, isHtml, resolveFile, sendBuffer, sendFile } from './serve.mjs';
-import { clearSessionCookie, readSession, rolesFor, sessionCookie } from './session.mjs';
+import { bearerMatches, clearSessionCookie, readSession, rolesFor, sessionCookie } from './session.mjs';
 import { WebDavError } from './webdav.mjs';
 
 const API = '/_pagepolish/api/';
+const ANNOTATE = `${API}v1/annotate/reviews/`;
 const NO_STORE = { 'Cache-Control': 'no-store' };
 
 function send(res, status, body, headers = {}) {
@@ -39,12 +42,6 @@ export function identify(req, ctx) {
   return session && { ...session, roles: rolesFor(session.groups, ctx.settings().roles) };
 }
 
-const sameSecret = (given, expected) => {
-  const a = Buffer.from(given);
-  const b = Buffer.from(expected);
-  return a.length === b.length && crypto.timingSafeEqual(a, b);
-};
-
 // The one check every non-GET route passes first: a valid session, an Origin
 // that is this server's own, and, for the JSON API, the session's bearer
 // token. Returns the user, or answers the request itself and returns null.
@@ -61,12 +58,9 @@ export function guard(req, res, ctx) {
     else text(res, 403, 'Cross-origin request refused');
     return null;
   }
-  if (api) {
-    const bearer = /^Bearer (.+)$/.exec(req.headers.authorization ?? '');
-    if (!bearer || !sameSecret(bearer[1], user.token)) {
-      json(res, 401, { error: 'Missing or wrong bearer token' });
-      return null;
-    }
+  if (api && !bearerMatches(req, user.token)) {
+    json(res, 401, { error: 'Missing or wrong bearer token' });
+    return null;
   }
   return user;
 }
@@ -186,6 +180,24 @@ export function createHandler(ctx) {
     return true;
   }
 
+  // Whether an Annotate scope exists for this user: a configured site's live
+  // pages, the folder if there is one, and (Task 11) reviews they can see.
+  function canUseScope(user, scope) {
+    const settings = ctx.settings();
+    if (scope.startsWith('live~')) return settings.sites.some((s) => s.name === scope.slice('live~'.length));
+    if (scope === 'folder') return Boolean(settings.folder);
+    return ctx.canSeeReview?.(user, scope) ?? false;
+  }
+
+  // /_pagepolish/api/v1/annotate/reviews/<scope>/<sub…>
+  function annotate(req, res, user, pathname) {
+    const parsed = pathSegments(pathname);
+    if (parsed.status) return json(res, parsed.status, { error: parsed.status === 400 ? 'Bad path' : 'Not found' });
+    const [scope, ...sub] = parsed.segments.slice(5);
+    if (!scope) return json(res, 404, { error: 'Not found' });
+    return handleAnnotate(req, res, { user, comments: ctx.comments, scope, sub, canUseScope });
+  }
+
   // Everything below "/" that is not the app: a git site (whose name shadows a
   // folder of the same name), else the folder, else the site list or a 404.
   async function content(req, res, url, pathname) {
@@ -215,7 +227,9 @@ export function createHandler(ctx) {
       if (!read) {
         // Routes for other methods arrive with the features that need them;
         // they all begin with guard().
-        if (!guard(req, res, ctx)) return;
+        const user = guard(req, res, ctx);
+        if (!user) return;
+        if (pathname.startsWith(ANNOTATE)) return await annotate(req, res, user, pathname);
         return text(res, 405, 'Method not allowed');
       }
 
@@ -228,6 +242,7 @@ export function createHandler(ctx) {
         if (pathname.startsWith(API)) return json(res, 403, { error: 'No access' });
         return page(res, 403, 'No access', '<p>Your account is not allowed to view these sites.</p>');
       }
+      if (pathname.startsWith(ANNOTATE)) return await annotate(req, res, user, pathname);
       if (pathname.startsWith(API)) return json(res, 404, { error: 'Not found' });
       return await content(req, res, url, pathname);
     } catch (error) {

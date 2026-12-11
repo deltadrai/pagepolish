@@ -8,11 +8,13 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { Comments } from '../src/comments.mjs';
 import { loadEnv, parseSettings } from '../src/config.mjs';
 import { configureGit } from '../src/git.mjs';
 import { createHandler } from '../src/http.mjs';
 import { Oidc } from '../src/oidc.mjs';
 import { Sites } from '../src/sites.mjs';
+import { StateRepo } from '../src/state.mjs';
 import { WebDav } from '../src/webdav.mjs';
 import { startFakeOidc } from './fake-oidc.mjs';
 import { startFakeWebdav } from './fake-webdav.mjs';
@@ -263,6 +265,11 @@ git = "${siteGit ?? `${gitServer.url}/sample.git`}"
     url: settings.folder.webdav, user: settings.folder.user, password: env.webdavPassword,
     cacheDir: path.join(serverDir, 'cache'), cacheSeconds: env.folderCacheSeconds, log: (m) => logs.push(m),
   });
-  handler = createHandler({ env, settings: () => settings, key, oidc, sites, webdav: () => webdav, log: (m) => logs.push(m) });
-  return { base, bare, sites, serverDir, settings, provider, logs, env, gitServer, dav, webdav, browser: () => browser(base) };
+  // The state repository without a remote: comments need only its working tree.
+  const stateDir = path.join(serverDir, 'state');
+  fs.mkdirSync(path.join(stateDir, '.git'), { recursive: true });
+  const state = new StateRepo({ url: 'unused', dir: stateDir, pushSeconds: 3600 });
+  const comments = new Comments(state);
+  handler = createHandler({ env, settings: () => settings, key, oidc, sites, state, comments, webdav: () => webdav, log: (m) => logs.push(m) });
+  return { base, bare, sites, serverDir, settings, provider, logs, env, gitServer, dav, webdav, state, comments, browser: () => browser(base) };
 }

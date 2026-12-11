@@ -76,7 +76,7 @@ export function loadEnv(env = process.env) {
 
 // ---- pagepolish.toml ----
 
-const SITE_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+export const SITE_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const isTable = (v) => typeof v === 'object' && v !== null && !Array.isArray(v);
 const isStringList = (v) => Array.isArray(v) && v.every((x) => typeof x === 'string');
 const isHttpUrl = (v) => {
