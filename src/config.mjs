@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import { parse } from 'smol-toml';
 
 export class ConfigError extends Error {
@@ -43,11 +44,59 @@ const REQUIRED = [
   'PAGEPOLISH_STATE_REPO',
   'PAGEPOLISH_OIDC_ISSUER',
   'PAGEPOLISH_OIDC_CLIENT_ID',
-  'PAGEPOLISH_OIDC_CLIENT_SECRET',
 ];
 
+// A secret is NAME or NAME_FILE (a path, e.g. a Docker secret under
+// /run/secrets), not both. From a file, trailing newlines are dropped.
+// Errors name the variable and the path, never a value.
+function secret(env, name) {
+  const direct = read(env, name, undefined);
+  const path = read(env, `${name}_FILE`, undefined);
+  if (path === undefined) return direct;
+  if (direct !== undefined) throw new ConfigError(`${name} and ${name}_FILE are both set; use only one`);
+  try {
+    return fs.readFileSync(path, 'utf8').replace(/[\r\n]+$/, '');
+  } catch (err) {
+    throw new ConfigError(`${name}_FILE: cannot read "${path}" (${err.code ?? 'error'})`);
+  }
+}
+
+// Each space-separated entry is only the lookup format of git's credential
+// store (https://user:token@host); git sends it as a Basic auth header. It is
+// never a request URL, so it must be https (http only for loopback, which the
+// tests use) with a user, a token and no path, query or fragment. Errors name
+// the entry's position and host, never the token.
+const LOOPBACK = new Set(['127.0.0.1', '[::1]', 'localhost']);
+
+function checkCredentials(value) {
+  value.split(/\s+/).filter(Boolean).forEach((entry, i) => {
+    const where = `PAGEPOLISH_GIT_CREDENTIALS entry ${i + 1}`;
+    let url;
+    try {
+      url = new URL(entry);
+    } catch {
+      throw new ConfigError(`${where} is not a URL of the form https://user:token@host`);
+    }
+    const at = `${where} (${url.host || 'no host'})`;
+    if (url.protocol !== 'https:' && !(url.protocol === 'http:' && LOOPBACK.has(url.hostname))) {
+      throw new ConfigError(`${at}: only https is allowed (http only for localhost)`);
+    }
+    if (!url.host || !url.username || !url.password) {
+      throw new ConfigError(`${at} needs a user and a token: https://user:token@host`);
+    }
+    if (url.pathname !== '/' || /[?#]/.test(entry)) {
+      throw new ConfigError(`${at} must be only https://user:token@host, without a path, query or fragment`);
+    }
+  });
+  return value;
+}
+
 export function loadEnv(env = process.env) {
+  const oidcSecret = secret(env, 'PAGEPOLISH_OIDC_CLIENT_SECRET');
+  const gitCredentials = checkCredentials((secret(env, 'PAGEPOLISH_GIT_CREDENTIALS') ?? '').split(/\s+/).filter(Boolean).join(' '));
+  const webdavPassword = secret(env, 'PAGEPOLISH_WEBDAV_PASSWORD') ?? '';
   const missing = REQUIRED.filter((k) => read(env, k, undefined) === undefined);
+  if (!oidcSecret) missing.push('PAGEPOLISH_OIDC_CLIENT_SECRET (or PAGEPOLISH_OIDC_CLIENT_SECRET_FILE)');
   if (missing.length) throw new ConfigError(`missing required environment variables: ${missing.join(', ')}`);
 
   const publicUrl = parsePublicUrl(env.PAGEPOLISH_PUBLIC_URL);
@@ -64,11 +113,11 @@ export function loadEnv(env = process.env) {
     oidc: {
       issuer: env.PAGEPOLISH_OIDC_ISSUER,
       clientId: env.PAGEPOLISH_OIDC_CLIENT_ID,
-      clientSecret: env.PAGEPOLISH_OIDC_CLIENT_SECRET,
+      clientSecret: oidcSecret,
       groupsClaim: read(env, 'PAGEPOLISH_OIDC_GROUPS_CLAIM', 'groups'),
     },
-    gitCredentials: read(env, 'PAGEPOLISH_GIT_CREDENTIALS', ''),
-    webdavPassword: read(env, 'PAGEPOLISH_WEBDAV_PASSWORD', ''),
+    gitCredentials,
+    webdavPassword,
     pollSeconds: positiveInt(env, 'PAGEPOLISH_POLL_SECONDS', 120),
     statePushSeconds: positiveInt(env, 'PAGEPOLISH_STATE_PUSH_SECONDS', 60),
     folderCacheSeconds: positiveInt(env, 'PAGEPOLISH_FOLDER_CACHE_SECONDS', 10),

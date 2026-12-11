@@ -113,8 +113,31 @@ repositories and read and write access to the state repository. Agent rounds
 push review branches to the site repositories, so it needs write access
 there too (publishing pushes to the default branch unless the site says
 `publish = "branch"`).
+A `PAGEPOLISH_GIT_CREDENTIALS` entry is only the lookup format of git's
+credential store: the server writes it to a `0600` file, and git sends the
+token as an HTTP Basic `Authorization` header. It is never used as a request
+URL and never appears on a command line. Entries must be `https` (plain `http`
+only for `localhost`, `127.0.0.1` and `::1`), with a user, a token, a host and
+nothing else: no path, query or fragment. The server refuses to start
+otherwise, naming the entry's position and host, never the token.
 `PAGEPOLISH_WEBDAV_PASSWORD` is only for folder pages. Keep the file private
 (`chmod 600`).
+
+To keep secrets out of the environment, each of `PAGEPOLISH_GIT_CREDENTIALS`,
+`PAGEPOLISH_WEBDAV_PASSWORD` and `PAGEPOLISH_OIDC_CLIENT_SECRET` also has a
+`_FILE` variant that holds a path. The file's content is used, a trailing
+newline dropped (for the credentials, entries may be separated by newlines).
+Set the plain variable or the `_FILE` one, not both. This fits Docker and
+Podman secrets, which are mounted under `/run/secrets/`:
+
+```
+PAGEPOLISH_OIDC_CLIENT_SECRET_FILE=/run/secrets/oidc_client_secret
+PAGEPOLISH_GIT_CREDENTIALS_FILE=/run/secrets/git_credentials
+PAGEPOLISH_WEBDAV_PASSWORD_FILE=/run/secrets/webdav_password
+```
+
+An unreadable file stops the server with an error that names the variable and
+the path.
 
 ### 5. Run the container
 
@@ -303,10 +326,11 @@ Empty variables count as unset.
 | `PAGEPOLISH_STATE_REPO` | required | git URL of the state repository; no `user:pass@` |
 | `PAGEPOLISH_OIDC_ISSUER` | required | OIDC issuer; discovery at `/.well-known/openid-configuration` |
 | `PAGEPOLISH_OIDC_CLIENT_ID` | required | client id |
-| `PAGEPOLISH_OIDC_CLIENT_SECRET` | required | client secret |
+| `PAGEPOLISH_OIDC_CLIENT_SECRET` | required (or `_FILE`) | client secret |
 | `PAGEPOLISH_OIDC_GROUPS_CLAIM` | `groups` | ID token claim that holds the groups |
-| `PAGEPOLISH_GIT_CREDENTIALS` | empty | space-separated `https://user:token@host` entries |
+| `PAGEPOLISH_GIT_CREDENTIALS` | empty | space-separated `https://user:token@host` entries (https only; no path, query or fragment) |
 | `PAGEPOLISH_WEBDAV_PASSWORD` | empty | password for `[folder].user` |
+| `PAGEPOLISH_OIDC_CLIENT_SECRET_FILE`, `PAGEPOLISH_GIT_CREDENTIALS_FILE`, `PAGEPOLISH_WEBDAV_PASSWORD_FILE` | unset | path of a file holding the secret instead of the variable; not both |
 | `PAGEPOLISH_DATA_DIR` | `./data` (the image: `/data`) | where everything is kept |
 | `PAGEPOLISH_HOST` | `0.0.0.0` | listen address |
 | `PAGEPOLISH_PORT` | `8080` | listen port |

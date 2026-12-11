@@ -1,5 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { loadEnv, parseSettings, ConfigError } from '../../src/config.mjs';
 
 const minimalEnv = {
@@ -266,4 +269,109 @@ test('credentials in URLs are refused: state repository, site git, folder webdav
   throwsConfig(() => parseSettings(`${ROLES}[[site]]\nname = "bom"\ngit = "http://token@git.example.com/bom.git"\n`), 'site "bom"', 'PAGEPOLISH_GIT_CREDENTIALS');
   throwsConfig(() => parseSettings(`${ROLES}[folder]\nwebdav = "https://bot:pw@cloud.example.com/dav/"\nuser = "bot"\n`), 'folder.webdav', 'PAGEPOLISH_WEBDAV_PASSWORD');
   assert.equal(parseSettings(`${ROLES}${site()}`).sites[0].git, 'https://git.example.com/bom.git');
+});
+
+// ---- PAGEPOLISH_GIT_CREDENTIALS entries ----
+
+const TOKEN = 'tok-SECRET-123';
+const withCreds = (value) => loadEnv({ ...minimalEnv, PAGEPOLISH_GIT_CREDENTIALS: value });
+
+test('credential entries: https with user, token and a bare host are accepted', () => {
+  const value = 'https://bot:tok@git.example.com https://u2:t2@other.example.org:8443/';
+  assert.equal(withCreds(value).gitCredentials, value);
+});
+
+test('credential entries: http is only for loopback hosts', () => {
+  for (const host of ['127.0.0.1:8080', '[::1]:8080', 'localhost']) {
+    assert.equal(withCreds(`http://u:t@${host}`).gitCredentials, `http://u:t@${host}`);
+  }
+  throwsConfig(() => withCreds(`http://u:${TOKEN}@example.com`), 'PAGEPOLISH_GIT_CREDENTIALS', 'entry 1', 'example.com', 'https');
+});
+
+test('credential entries: a user and a password are both required', () => {
+  for (const entry of [`https://${TOKEN}@git.example.com`, 'https://u:@git.example.com', 'https://:t@git.example.com', 'https://git.example.com']) {
+    throwsConfig(() => withCreds(entry), 'PAGEPOLISH_GIT_CREDENTIALS', 'entry 1', 'git.example.com');
+  }
+});
+
+test('credential entries: no path, query or fragment; a bad entry is named by position and host', () => {
+  for (const tail of ['/acme/repo.git', '?x=1', '#frag', '/?x=1']) {
+    throwsConfig(() => withCreds(`https://u:t@git.example.com${tail}`), 'entry 1', 'git.example.com');
+  }
+  throwsConfig(() => withCreds('https://u:t@git.example.com ftp://u:t@other.example.org'), 'entry 2', 'other.example.org');
+  throwsConfig(() => withCreds('https://u:t@git.example.com not-a-url'), 'entry 2');
+});
+
+test('credential entries: an error never contains the token', () => {
+  for (const entry of [`http://u:${TOKEN}@example.com`, `https://u:${TOKEN}@git.example.com/x`, `https://u:${TOKEN}@git.example.com?q`,
+    `ftp://u:${TOKEN}@git.example.com`, `https://u:${TOKEN}@`, `u:${TOKEN}@git.example.com`, `https://${TOKEN}@git.example.com`]) {
+    assert.throws(() => withCreds(entry), (e) => e instanceof ConfigError && !e.message.includes(TOKEN), entry.replace(TOKEN, '***'));
+  }
+});
+
+// ---- secrets from files ----
+
+function secretFiles(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pp-secret-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return (name, content) => {
+    const file = path.join(dir, name);
+    fs.writeFileSync(file, content);
+    return file;
+  };
+}
+
+test('PAGEPOLISH_OIDC_CLIENT_SECRET_FILE replaces the variable; a trailing newline is trimmed', (t) => {
+  const write = secretFiles(t);
+  const { PAGEPOLISH_OIDC_CLIENT_SECRET: _omit, ...rest } = minimalEnv;
+  const e = loadEnv({ ...rest, PAGEPOLISH_OIDC_CLIENT_SECRET_FILE: write('oidc', 'from-file\n') });
+  assert.equal(e.oidc.clientSecret, 'from-file');
+  assert.equal(loadEnv({ ...rest, PAGEPOLISH_OIDC_CLIENT_SECRET_FILE: write('oidc2', 'x\r\n') }).oidc.clientSecret, 'x');
+  // The missing-variable error is satisfied by either form, and names both when neither is set.
+  throwsConfig(() => loadEnv(rest), 'PAGEPOLISH_OIDC_CLIENT_SECRET');
+});
+
+test('PAGEPOLISH_WEBDAV_PASSWORD_FILE is read and trimmed', (t) => {
+  const write = secretFiles(t);
+  assert.equal(loadEnv({ ...minimalEnv, PAGEPOLISH_WEBDAV_PASSWORD_FILE: write('dav', 'dav-pw\n') }).webdavPassword, 'dav-pw');
+});
+
+test('PAGEPOLISH_GIT_CREDENTIALS_FILE: entries separated by whitespace or newlines, validated like the variable', (t) => {
+  const write = secretFiles(t);
+  const e = loadEnv({ ...minimalEnv, PAGEPOLISH_GIT_CREDENTIALS_FILE: write('git', 'https://u:t@git.example.com\nhttps://v:s@other.example.org \n\n') });
+  assert.equal(e.gitCredentials, 'https://u:t@git.example.com https://v:s@other.example.org');
+  const bad = write('bad', `http://u:${TOKEN}@example.com\n`);
+  assert.throws(() => loadEnv({ ...minimalEnv, PAGEPOLISH_GIT_CREDENTIALS_FILE: bad }),
+    (e2) => e2 instanceof ConfigError && e2.message.includes('example.com') && !e2.message.includes(TOKEN));
+});
+
+test('a variable and its _FILE variant together are refused, without printing either value', (t) => {
+  const write = secretFiles(t);
+  const file = write('both', 'file-secret\n');
+  const cases = [
+    ['PAGEPOLISH_OIDC_CLIENT_SECRET', { PAGEPOLISH_OIDC_CLIENT_SECRET: 'env-secret' }],
+    ['PAGEPOLISH_WEBDAV_PASSWORD', { PAGEPOLISH_WEBDAV_PASSWORD: 'env-secret' }],
+    ['PAGEPOLISH_GIT_CREDENTIALS', { PAGEPOLISH_GIT_CREDENTIALS: 'https://u:env-secret@git.example.com' }],
+  ];
+  for (const [name, extra] of cases) {
+    assert.throws(() => loadEnv({ ...minimalEnv, ...extra, [`${name}_FILE`]: file }),
+      (e) => e instanceof ConfigError && e.message.includes(name) && e.message.includes(`${name}_FILE`) &&
+        !e.message.includes('env-secret') && !e.message.includes('file-secret'), name);
+  }
+});
+
+test('an empty _FILE variable counts as unset', () => {
+  assert.equal(loadEnv({ ...minimalEnv, PAGEPOLISH_WEBDAV_PASSWORD: 'pw', PAGEPOLISH_WEBDAV_PASSWORD_FILE: '' }).webdavPassword, 'pw');
+});
+
+test('an unreadable _FILE is refused, naming the variable and the path', (t) => {
+  const write = secretFiles(t);
+  const dir = path.dirname(write('x', ''));
+  for (const name of ['PAGEPOLISH_OIDC_CLIENT_SECRET', 'PAGEPOLISH_WEBDAV_PASSWORD', 'PAGEPOLISH_GIT_CREDENTIALS']) {
+    const env = { ...minimalEnv };
+    if (name === 'PAGEPOLISH_OIDC_CLIENT_SECRET') delete env[name];
+    const missing = path.join(dir, 'does-not-exist');
+    throwsConfig(() => loadEnv({ ...env, [`${name}_FILE`]: missing }), `${name}_FILE`, missing);
+  }
+  throwsConfig(() => loadEnv({ ...minimalEnv, PAGEPOLISH_WEBDAV_PASSWORD_FILE: dir }), 'PAGEPOLISH_WEBDAV_PASSWORD_FILE', dir);
 });
