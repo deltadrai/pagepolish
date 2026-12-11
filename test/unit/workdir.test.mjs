@@ -182,8 +182,8 @@ test('isRisky: a new host, new handler code or a new javascript: body is risky',
   // Not risky: the same host with another path, a link's text, a handler
   // untouched, an edit far from any code.
   assert.equal(P('<a href="https://a.example/x">a</a>', '<a href="https://a.example/y/z?q=1#f">a</a>'), false);
-  assert.equal(P('<img src="https://a.example/x.png">', '<img src="https://a.example/x.png\'@evil.example/x.png">'), false, 'the "@" is in the path: the host is a.example');
   assert.equal(P('<a href="https://a.example/">a</a>', '<a href="https://a.example/">a link</a>'), false);
+  assert.equal(P('<a href="https://a.example/">a</a><p>Write to me@b.example</p>', '<a href="https://a.example/">a link</a><p>Write to me@b.example</p>'), false, 'an e-mail address kept');
   assert.equal(P('<p onclick="a()">x</p>', '<p onclick="a()" >x</p>'), false, 'same code');
   const filler = '<p>' + 'lorem ipsum '.repeat(200) + '</p>';
   const page = (text) => `<button onclick="buy()">b</button>${filler}<p>${text}</p><a href="javascript:void(0)">x</a>`;
@@ -191,7 +191,7 @@ test('isRisky: a new host, new handler code or a new javascript: body is risky',
   assert.equal(P('<p onclick="a()">x</p><p>old</p>', '<p onclick="a()">x</p><p>new</p>'), true, 'within reach of a handler counts as its code');
 });
 
-test('isRisky: bypasses of the target comparison found in review', () => {
+test('isRisky: what the old target comparison missed: code past "(", quote references, tabs, swaps, lists', () => {
   const P = (before, after) => isRisky('a.html', before, after);
   // A javascript: body that grows past a "(".
   assert.equal(P('<a href="javascript:void(0)">a</a>', `<a href="javascript:void(eval(atob('c3RlYWwoKQ==')))">a</a>`), true);
@@ -203,15 +203,41 @@ test('isRisky: bypasses of the target comparison found in review', () => {
   // Swaps: one URL or "//" gone, another added.
   assert.equal(P('<p>a</p><a href="https://a.example/">a</a>', '<p>a</p><a href="/x">a</a><img src="h\tttps:/\t/evil.example/a.png">'), true);
   assert.equal(P('<p>a // b</p>', '<p>a b</p><img src="/\t/evil.example/a.png">'), true);
-  // Another host behind userinfo.
+  // A second URL in a whitespace-separated list.
+  assert.equal(P('<p>a</p>', '<p>a</p><a href="a.html" ping="/a https:evil.example/b">x</a>'), true);
+  assert.equal(P('<p>a</p>', '<p>a</p><img srcset="a.png 1x,https:evil.example/b.png 2x">'), true);
+});
+
+test('isRisky: another host behind userinfo or past the end of an unquoted value', () => {
+  const P = (before, after) => isRisky('a.html', before, after);
+  // The host is what follows the last "@" before the URL ends; a quote, ">"
+  // or "(" inside a double-quoted value is userinfo.
   for (const tail of ["'@evil.example/", '>@evil.example/', '(@evil.example/']) {
     assert.equal(P('<a href="https://partner.example">p</a>', `<a href="https://partner.example${tail}">p</a>`), true, tail);
   }
   assert.equal(P('<iframe src="https://www.youtube-nocookie.com"></iframe>', '<iframe src="https://www.youtube-nocookie.com(@evil.example/"></iframe>'), true);
   assert.equal(P('<link rel=stylesheet href="https://cdn.example/a.css">', `<link rel=stylesheet href="https://cdn.example'@evil.example/a.css">`), true);
-  // A second URL in a whitespace-separated list.
-  assert.equal(P('<p>a</p>', '<p>a</p><a href="a.html" ping="/a https:evil.example/b">x</a>'), true);
-  assert.equal(P('<p>a</p>', '<p>a</p><img srcset="a.png 1x,https:evil.example/b.png 2x">'), true);
+  // The same with a decoy "@" of the old host after the value: in an
+  // attribute, in the link text, far behind long userinfo, behind %2f (which
+  // does not end userinfo).
+  const link = '<a href="https://a.example/">x</a>';
+  assert.equal(P(link, `<a href="https://a.example'@evil.example" title="z@a.example">x</a>`), true, 'decoy in an attribute');
+  assert.equal(P(link, `<a href="https://a.example'@evil.example">mail z@a.example</a>`), true, 'decoy in the text');
+  assert.equal(P(link, `<a href="https://a.example'${'x'.repeat(300)}@evil.example" title="z@a.example">x</a>`), true, 'long userinfo');
+  assert.equal(P(link, `<a href="https://a.example%2f${'x'.repeat(300)}@evil.example" title="z@a.example">x</a>`), true, 'long userinfo behind %2f');
+  // An unquoted value ends at whitespace (a tab too); what follows is another attribute.
+  assert.equal(P('<img src="https://a.example/x.png">', '<img src=https://evil.example alt=x@a.example>'), true);
+  assert.equal(P('<img src="https://a.example/x.png">', '<img src=https://evil.example\talt=x@a.example>'), true, 'tab');
+  assert.equal(P('<iframe src="https://www.youtube-nocookie.com/embed/x"></iframe>', '<iframe src=https://evil.example title=v@www.youtube-nocookie.com></iframe>'), true);
+  assert.equal(P(link, '<a href=https://evil.example>mail z@a.example</a>'), true, 'unquoted, decoy in the text');
+  assert.equal(P('<div style="background:url(https://a.example/x.png)">', '<div style="background:url(https://evil.example) ;--x:a@a.example">'), true);
+  // Accepted false alarms (R26 over-approximates the host): an "@" in the path, a new e-mail address right after a link.
+  assert.equal(P('<img src="https://a.example/x.png">', '<img src="https://a.example/x.png\'@evil.example/x.png">'), true, 'the "@" is in the path');
+  assert.equal(P(link, '<a href="https://a.example/">x</a> or me@b.example'), true, 'e-mail address after a link');
+  // A host ends at its port, an IPv6 address at "]".
+  assert.equal(P(link, '<a href="https://a.example:8443/">x</a>'), false, 'the same host on another port');
+  assert.equal(P(link, `<a href="https://evil.example:${'0'.repeat(300)}443/">x</a>`), true, 'another host, long port');
+  assert.equal(P('<a href="http://[::1]:8080/">x</a>', '<a href="http://[::2]:8080/">x</a>'), true, 'IPv6');
 });
 
 test('isRisky: bypasses found in review', () => {
@@ -240,6 +266,18 @@ test('isRisky stays fast on hostile input (the agent writes it)', () => {
     '//'.repeat(M / 2), '&#47;'.repeat(M / 5), 'url( '.repeat(M / 5), '\\2f'.repeat(M / 3), '<a onx=1 '.repeat(M / 9),
     'https:'.repeat(M / 6), 'h t t p s :'.repeat(M / 11), 'a@'.repeat(M / 2), 'javascript:'.repeat(M / 11)]) {
     isRisky('a.html', '', text);
+  }
+  assert.ok(Date.now() - started < 3000, `took ${Date.now() - started} ms`);
+});
+
+test('isRisky stays fast when the page already is hostile and the edit keeps its tokens', () => {
+  const M = 1 << 20;
+  const started = Date.now();
+  for (const unit of ['ws:', 'w s :', 'https:a', 'ws:@', '//a@', ' onx=', 'h t t p s : / /']) {
+    const text = unit.repeat(Math.floor(M / unit.length));
+    const mid = text.length >> 1;
+    isRisky('a.html', text, `${text.slice(0, mid)}Q${text.slice(mid + 1)}`);
+    isRisky('a.html', text, text.slice(1) + text[0]); // shifted: nothing lines up with the old text
   }
   assert.ok(Date.now() - started < 3000, `took ${Date.now() - started} ms`);
 });

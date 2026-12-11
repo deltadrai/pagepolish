@@ -157,6 +157,13 @@ const CODE_SCHEME = schemes(['javascript:', 'vbscript:', 'data:text/html']);
 const NAMED = { colon: ':', tab: '\t', newline: '\n', sol: '/', bsol: '\\', lpar: '(', rpar: ')', quot: '"', apos: "'", lt: '<', gt: '>', amp: '&' };
 const codePoint = (n, fallback) => (n <= 0x10ffff ? String.fromCodePoint(n) : fallback);
 
+// A percent escape of / \ ? # decodes to a private-use stand-in first: a URL
+// parser leaves "%2f" in userinfo alone, so it must not end a URL's authority
+// (see hostView). Everywhere else the stand-in is the character itself.
+const STAND_IN = { '2f': '\ue000', '5c': '\ue001', '3f': '\ue002', '23': '\ue003' };
+const HAS_STAND_IN = /[\ue000-\ue003]/;
+const unmark = (text) => text.replace(/[\ue000-\ue003]/g, (c) => '/\\?#'[c.charCodeAt(0) - 0xe000]);
+
 // What a browser may make of the text: character references, percent
 // escapes and (with `css`) CSS escapes decoded, lowercased.
 function decode(text, css) {
@@ -165,12 +172,14 @@ function decode(text, css) {
       if (name !== undefined) return NAMED[name.toLowerCase()] ?? m;
       return codePoint(hex !== undefined ? parseInt(hex, 16) : Number(dec), m);
     })
-    .replace(/%([0-9a-f]{2})/gi, (_, h) => String.fromCharCode(parseInt(h, 16)));
-  if (css) t = t.replace(/\\([0-9a-f]{1,6})[ \t\n\r\f]?|\\([^0-9a-f\r\n\f])/gi, (m, hex, ch) => (hex !== undefined ? codePoint(parseInt(hex, 16), m) : ch));
+    .replace(/%([0-9a-f]{2})/gi, (_, h) => STAND_IN[h.toLowerCase()] ?? String.fromCharCode(parseInt(h, 16)));
+  if (css) t = t.replace(/[\\\ue001]([0-9a-f]{1,6})[ \t\n\r\f]?|[\\\ue001]([^0-9a-f\r\n\f])/gi, (m, hex, ch) => (hex !== undefined ? codePoint(parseInt(hex, 16), m) : ch));
   return t.toLowerCase();
 }
 
 const SPACE = /[\s\u0000-\u001f\u007f-\u009f]+/g;
+// The runs SPACE matches, except a single space (left as it is: faster).
+const COLLAPSE = /[\s\u0000-\u001f\u007f-\u009f]{2,}|(?! )[\s\u0000-\u001f\u007f-\u009f]/g;
 
 function count(text, token) {
   let n = 0;
@@ -178,75 +187,180 @@ function count(text, token) {
   return n;
 }
 
-// One reading of the text: decoded and lowercased, whitespace and controls
-// collapsed to one space, and squashed out, with where each collapsed
-// position lands in the squashed text.
-function reading(text, css) {
-  const collapsed = decode(text, css).replace(SPACE, ' ');
-  const squashed = collapsed.replaceAll(' ', '');
-  const toSquashed = new Int32Array(collapsed.length + 1);
-  for (let i = 0, k = 0; i <= collapsed.length; i++) {
-    toSquashed[i] = k;
-    if (collapsed[i] !== ' ') k++;
+// Where each match of a global regex ends, in order.
+function matchEnds(text, re) {
+  const ends = [];
+  re.lastIndex = 0;
+  while (re.exec(text)) ends.push(re.lastIndex);
+  return ends;
+}
+
+// The text without its spaces. (replaceAll keeps a list of every match: with
+// a space every other character that is ten times slower and larger.)
+function squash(text) {
+  if (!text.includes(' ')) return text;
+  const parts = [];
+  const chunk = new Uint16Array(8192);
+  let n = 0;
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    if (c === 32) continue;
+    chunk[n++] = c;
+    if (n === chunk.length) {
+      parts.push(String.fromCharCode.apply(null, chunk));
+      n = 0;
+    }
   }
-  return { collapsed, squashed, toSquashed };
+  parts.push(String.fromCharCode.apply(null, chunk.subarray(0, n)));
+  return parts.join('');
+}
+
+// One reading of the text: decoded and lowercased, whitespace and controls
+// collapsed to one space, and squashed out, with where URL schemes end in
+// the collapsed text. The marked texts keep the stand-ins (the same strings
+// when there are none).
+function reading(text, css) {
+  const marked = decode(text, css).replace(COLLAPSE, ' ');
+  const hasMarks = HAS_STAND_IN.test(marked);
+  const collapsed = hasMarks ? unmark(marked) : marked;
+  const squashed = squash(collapsed);
+  const schemeEnds = matchEnds(collapsed, URL_SCHEME);
+  return { collapsed, squashed, schemeEnds, markedCollapsed: marked, markedSquashed: hasMarks ? squash(marked) : squashed };
 }
 
 // Every count of one reading, as token -> n.
-function counts({ collapsed, squashed }) {
+function counts({ collapsed, squashed, schemeEnds }) {
   const tally = new Map();
   for (const token of RISKY_TOKENS) tally.set(token, count(squashed, token));
   tally.set('//', (squashed.match(SLASH_PAIR) ?? []).length);
-  tally.set('scheme', (collapsed.match(URL_SCHEME) ?? []).length + (collapsed.match(CODE_SCHEME) ?? []).length);
+  tally.set('scheme', schemeEnds.length + (collapsed.match(CODE_SCHEME) ?? []).length);
   return tally;
 }
 
-// Where a host starts in the squashed text: after a run of slashes ("/\" is "//").
-const SLASH_RUN = /[/\\]{2,}/g;
-const ENDS_AUTHORITY = new Set(['/', '\\', '?', '#']);
-const ENDS_VALUE = new Set(['"', "'", '(', ')', '<', '>', ',', ';']);
-const HOST_MAX = 256;
+// The lengths of the common prefix and the common suffix of two texts (not overlapping).
+function common(a, b) {
+  const max = Math.min(a.length, b.length);
+  let pre = 0;
+  while (pre < max && a[pre] === b[pre]) pre++;
+  let suf = 0;
+  while (suf < max - pre && a[a.length - 1 - suf] === b[b.length - 1 - suf]) suf++;
+  return { pre, suf };
+}
 
-// The hosts of every URL in the squashed text, as host -> n. Two readings
-// per URL: the authority cut at the end of an attribute value, and (as a URL
-// parser does, quotes being userinfo) cut only at / \ ? #; then the part
-// after the last "@". Linear: next-stop and last-"@" tables, no rescans.
-function hosts({ collapsed, squashed: text, toSquashed }) {
-  const n = text.length;
-  const nextEnd = new Int32Array(n + 1);
-  const nextStop = new Int32Array(n + 1);
-  nextEnd[n] = n;
-  nextStop[n] = n;
-  for (let i = n - 1; i >= 0; i--) {
-    nextEnd[i] = ENDS_AUTHORITY.has(text[i]) ? i : nextEnd[i + 1];
-    nextStop[i] = ENDS_VALUE.has(text[i]) ? i : nextStop[i + 1];
+// Hosts (R26). A host starts after a URL scheme and its slashes, or after a
+// run of 2+ slashes ("/\" is "//"). Candidates: the text from every host
+// start, and from after every "@" up to HOST_MAX characters past the last
+// host start or still in its authority (no / \ ? # since), each cut at
+// HOST_END. Whichever "@" a browser takes as the last one and wherever it
+// ends the attribute value, its host is among them. Also cut at ":" (the
+// port; not inside "[…]"): a browser's host ends there too, and it keeps
+// the candidates from overlapping, so all keys together are at most twice
+// the text. Read in the collapsed text and in the squashed text (hosts split
+// by tabs and newlines).
+const SLASH_RUN = /[/\\]{2,}/g;
+const HOST_MAX = 256;
+const codes = (chars) => {
+  const table = new Uint8Array(128);
+  for (const c of chars) table[c.charCodeAt(0)] = 1;
+  return table;
+};
+const HOST_END = codes('/\\?#"\'()<>,;@ ');
+const AUTHORITY_END = /[/\\?#]/g;
+const [SLASH, BACKSLASH, COLON, OPEN, CLOSE] = ['/', '\\', ':', '[', ']'].map((c) => c.charCodeAt(0));
+
+// Where host candidates start in one text of a reading, in order.
+function hostView(text, marked, schemeEnds) {
+  // Host starts: after each scheme and the slashes after it, after each run
+  // of slashes. Both lists are in order; merged, they stay in order.
+  const runs = matchEnds(text, SLASH_RUN);
+  const starts = new Int32Array(schemeEnds.length + runs.length);
+  let n = 0;
+  for (let i = 0, k = 0; i < schemeEnds.length || k < runs.length; ) {
+    let p;
+    if (i < schemeEnds.length && (k === runs.length || schemeEnds[i] <= runs[k])) {
+      for (p = schemeEnds[i++]; text.charCodeAt(p) === SLASH || text.charCodeAt(p) === BACKSLASH; ) p++;
+    } else p = runs[k++];
+    if (n === 0 || p !== starts[n - 1]) starts[n++] = p;
   }
-  const lastAt = new Int32Array(n);
-  for (let i = 0, at = -1; i < n; i++) {
-    if (text[i] === '@') at = i;
-    lastAt[i] = at;
-  }
-  const tally = new Map();
-  const add = (start, end) => {
-    const host = end - start > HOST_MAX ? `${text.slice(start, start + HOST_MAX)}…` : text.slice(start, end);
-    tally.set(host, (tally.get(host) ?? 0) + 1);
+  // The first literal / \ ? # at or after `from`. `from` never decreases, so
+  // a found end is reused until `from` passes it: the text is searched once.
+  let found = -1;
+  const authorityEnd = (from) => {
+    if (found < from) {
+      AUTHORITY_END.lastIndex = from;
+      found = AUTHORITY_END.exec(marked)?.index ?? Infinity;
+    }
+    return found;
   };
-  const afterAt = (start, end) => (end > start && lastAt[end - 1] >= start ? lastAt[end - 1] + 1 : start);
-  const starts = [];
-  for (const m of collapsed.matchAll(URL_SCHEME)) {
-    let p = toSquashed[m.index + m[0].length];
-    while (text[p] === '/' || text[p] === '\\') p++;
-    starts.push(p);
+  let ats = 0;
+  for (let at = marked.indexOf('@'); at !== -1; at = marked.indexOf('@', at + 1)) ats++;
+  const spots = new Int32Array(n + ats);
+  let m = 0;
+  let k = 0;
+  let last = -1;
+  for (let at = marked.indexOf('@'); at !== -1; at = marked.indexOf('@', at + 1)) {
+    while (k < n && starts[k] <= at) spots[m++] = last = starts[k++];
+    if (last >= 0 && (at - last < HOST_MAX || authorityEnd(last) > at)) spots[m++] = at + 1;
   }
-  for (const m of text.matchAll(SLASH_RUN)) starts.push(m.index + m[0].length);
-  for (const p of starts) {
-    const valueEnd = Math.min(nextEnd[p], nextStop[p]);
-    add(afterAt(p, valueEnd), valueEnd);
-    const urlEnd = nextEnd[p];
-    const start = afterAt(p, urlEnd);
-    add(start, Math.min(nextStop[start], urlEnd));
+  while (k < n) spots[m++] = starts[k++];
+  return { text, spots: spots.subarray(0, m) };
+}
+
+// The squashed positions of positions in the collapsed text, in order.
+function squashedAt(collapsed, positions) {
+  let spaces = 0;
+  let space = collapsed.indexOf(' ');
+  return positions.map((p) => {
+    for (; space !== -1 && space < p; space = collapsed.indexOf(' ', space + 1)) spaces++;
+    return p - spaces;
+  });
+}
+
+const collapsedView = (r) => hostView(r.collapsed, r.markedCollapsed, r.schemeEnds);
+const squashedView = (r) => hostView(r.squashed, r.markedSquashed, squashedAt(r.collapsed, r.schemeEnds));
+
+// The host candidate at `q` (HOST_MAX + 1 characters: longer than any host).
+function hostAt(text, q) {
+  const end = Math.min(q + HOST_MAX + 1, text.length);
+  const v6 = text.charCodeAt(q) === OPEN;
+  let e = q;
+  while (e < end) {
+    const c = text.charCodeAt(e);
+    if ((c < 128 && HOST_END[c]) || (v6 ? (c === OPEN && e > q) || c === CLOSE : c === COLON)) break;
+    e++;
   }
-  return tally;
+  return text.slice(q, e);
+}
+
+// Whether `after` has a host candidate more often than `before` (one reading
+// each). A candidate at the same place in both texts whose characters lie in
+// their common prefix or suffix is the same in both and cancels out, so only
+// candidates near the edit are read: an edit far from any URL costs nothing.
+function newHost(b, a) {
+  const { pre, suf } = common(b.text, a.text);
+  const shift = a.text.length - b.text.length;
+  const seen = new Uint8Array(b.text.length + 1);
+  for (const q of b.spots) seen[q] = 1;
+  const rest = [];
+  for (const q of a.spots) {
+    const p = q + HOST_MAX + 1 <= pre ? q : q >= a.text.length - suf ? q - shift : -1;
+    if (p >= 0 && seen[p] === 1) seen[p] = 2;
+    else rest.push(q);
+  }
+  if (!rest.length) return false;
+  const have = new Map();
+  for (const q of b.spots) {
+    if (seen[q] !== 1) continue;
+    const host = hostAt(b.text, q);
+    have.set(host, (have.get(host) ?? 0) + 1);
+  }
+  for (const q of rest) {
+    const host = hostAt(a.text, q);
+    const n = have.get(host) ?? 0;
+    if (!n) return true;
+    have.set(host, n - 1);
+  }
+  return false;
 }
 
 // Code: event handlers (refinement ii's boundary) and javascript:,
@@ -273,11 +387,7 @@ const fragment = (text, p) => text.slice(p, p + CODE_SPAN).replace(SPACE, '');
 // fragments that reach into the edited part are built and compared: linear,
 // and an edit far from any code costs nothing. Over CODE_MAX of them → new.
 function newCode(before, after) {
-  const max = Math.min(before.length, after.length);
-  let pre = 0;
-  while (pre < max && before[pre] === after[pre]) pre++;
-  let suf = 0;
-  while (suf < max - pre && before[before.length - 1 - suf] === after[after.length - 1 - suf]) suf++;
+  const { pre, suf } = common(before, after);
   const near = (text) => codeAt(text).filter(({ p, reach }) => !(reach <= pre || p - 1 >= text.length - suf));
   const changed = near(after);
   if (!changed.length) return false;
@@ -299,20 +409,26 @@ function newCode(before, after) {
 
 const grew = (before, after) => [...after].some(([key, n]) => n > (before.get(key) ?? 0));
 
+// Whether one reading of `before` and `after` finds anything new.
+function grows(b, a) {
+  if (grew(counts(b), counts(a))) return true;
+  for (const view of [collapsedView, squashedView]) if (newHost(view(b), view(a))) return true;
+  return newCode(b.collapsed, a.collapsed);
+}
+
 // True when the change of `file` from `before` to `after` is risky: a script
 // file changed, a <script> element changed or was added, a risky token occurs
 // more often, a URL host occurs more often, or there is new handler or
 // javascript: code. Read twice, with and without CSS escapes decoded ("\2f"
-// is "/" in CSS, "/\e" is "//" in a URL).
+// is "/" in CSS, "/\e" is "//" in a URL); without a backslash left after
+// decoding, both readings are the same and one is enough.
 export function isRisky(file, before, after) {
   if (before === after) return false;
   if (SCRIPT_FILE.test(file)) return true;
   const regions = (text) => text.match(SCRIPT_REGION) ?? [];
   if (JSON.stringify(regions(before)) !== JSON.stringify(regions(after))) return true;
-  for (const css of [false, true]) {
-    const [b, a] = [before, after].map((text) => reading(text, css));
-    if (grew(counts(b), counts(a)) || grew(hosts(b), hosts(a))) return true;
-    if (newCode(b.collapsed, a.collapsed)) return true;
-  }
-  return false;
+  const plain = [before, after].map((text) => reading(text, false));
+  if (grows(...plain)) return true;
+  if (!plain.some((r) => /[\\\ue001]/.test(r.markedCollapsed))) return false;
+  return grows(...[before, after].map((text) => reading(text, true)));
 }
