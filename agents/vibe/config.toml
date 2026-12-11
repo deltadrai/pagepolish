@@ -1,0 +1,41 @@
+# Vibe configuration for the pages review server ($VIBE_HOME/config.toml in
+# the image). The server passes --agent site-editor, --enabled-tools,
+# --approval-policy accept-edits, --model and the turn, price and time limits
+# on every run (src/agent.mjs).
+#
+# Resulting permissions in a review round (checked against Vibe 3.1.5 with a
+# scripted model, test/fake-llm.mjs mode "probe"):
+# - read_file, edit, write_file, todo: allowed inside the site folder of the
+#   review worktree (the working directory);
+# - bash: only the allowlisted read-only commands below; everything else is
+#   denied (headless runs cannot ask, so a call that needs approval fails);
+# - anything outside the working directory: refused;
+# - run_typescript (code mode) goes through the same checks.
+# The server additionally undoes a round that changes a dotfile.
+
+active_model = "mistral-large-4-0"   # Mistral Large 4 (built-in alias)
+default_agent = "site-editor"
+default_approval_policy = "accept-edits"
+enable_auto_approve = false
+outside_workdir = "deny"
+enabled_tools = ["read_file", "edit", "write_file", "todo", "bash"]
+
+# Nothing the edits need: no connectors (web search), MCP, subagents or updates.
+enable_connectors = false
+enable_mcp = false
+enable_subagents = false
+enable_update_checks = false
+enable_auto_update = false
+enable_telemetry = false
+
+# Vibe's one-shot migration bash_read_only_defaults_v1 would otherwise run on
+# the first start and widen the allowlist below to every default read-only
+# command (cat, find, head, …), writing that into $VIBE_HOME/config.toml for
+# all later rounds. Marked as applied, it leaves the allowlist as written.
+applied_migrations = ["bash_read_only_defaults_v1"]
+
+[tools.bash]
+# find is listed because Vibe's migration _migrate_bash_allowlist adds it to
+# every allowlist, unconditionally. Vibe sends find with -exec, -delete,
+# -fprint… to approval, which headless runs deny, so it stays read-only.
+allowlist = ["find", "grep", "ls", "wc"]

@@ -1,0 +1,3 @@
+# Mistral Vibe CLI for the pages review server.
+# Regenerate: uv pip compile --python-version 3.13 --python-platform aarch64-unknown-linux-gnu --generate-hashes -o requirements.txt requirements.in
+mistral-vibe==3.1.5
