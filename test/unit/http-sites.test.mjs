@@ -95,10 +95,11 @@ git = "${siteGit ?? `${gitServer.url}/sample.git`}"
     redirectUri: `${env.origin}/_pagepolish/callback`, groupsClaim: 'groups', key,
   });
   const logs = [];
-  const sites = new Sites({ dataDir: tmpDir('server-'), log: (m) => logs.push(m) });
+  const serverDir = tmpDir('server-');
+  const sites = new Sites({ dataDir: serverDir, log: (m) => logs.push(m) });
   await sites.apply(settings.sites);
   handler = createHandler({ env, settings: () => settings, key, oidc, sites, log: (m) => logs.push(m) });
-  return { base, bare, sites, provider, logs, env, gitServer, browser: () => browser(base) };
+  return { base, bare, sites, serverDir, settings, provider, logs, env, gitServer, browser: () => browser(base) };
 }
 
 // A raw request: fetch() would normalise "/sample/../x".
@@ -155,7 +156,13 @@ test('git site served behind login', async (t) => {
 
   const traversal = await rawGet(base, '/sample/../PAGEPOLISH.md', { cookie: b.cookie() });
   assert.equal(traversal.status, 404);
-  for (const bad of ['/sample/%2e%2e/PAGEPOLISH.md', '/sample/%2E%2E%2FPAGEPOLISH.md', '/sample/.git/config', '/sample/img%5C..%5Clogo.svg', '/sample/a%00b']) {
+  // Each of these would be served, or routed elsewhere, if the path were
+  // normalised before the segments are checked.
+  for (const bad of [
+    '/sample/%2e%2e/PAGEPOLISH.md', '/sample/%2E%2E%2FPAGEPOLISH.md', '/sample/.git/config', '/sample/img%5C..%5Clogo.svg', '/sample/a%00b',
+    '/sample/%2e%2e/index.html', '/sample/../sample/index.html', '/sample/.%2e/sample/index.html', '/sample/%2e/index.html', '/sample/./index.html',
+    '/sample/a%5Cb', '/sample/img\\..\\index.html', '/sample/img/%2e%2e/index.html', '/sample//index.html', '/healthz/../sample/index.html',
+  ]) {
     assert.equal((await rawGet(base, bad, { cookie: b.cookie() })).status, 404, bad);
   }
   assert.equal((await rawGet(base, '/sample/%E0%A4%A', { cookie: b.cookie() })).status, 400);
@@ -309,6 +316,43 @@ test('a site that cannot be cloned is a 503 and logged once, credentials redacte
   const mine = logs.filter((l) => l.startsWith('sample:'));
   assert.equal(mine.length, 1);
   assert.doesNotMatch(logs.join('\n') + state.error, /s3cret/);
+});
+
+test('a cloned site keeps serving when the remote goes away; the error is kept and logged once', async (t) => {
+  const { browser: newBrowser, sites, gitServer, logs } = await setup(t);
+  const b = newBrowser();
+  assert.equal((await b.follow(PAGE)).status, 200);
+  await gitServer.close();
+
+  await sites.syncAll();
+  await sites.syncAll();
+  const state = sites.get('sample');
+  assert.match(state.error, /git .*failed/);
+  assert.ok(state.siteDir);
+  const res = await b.request(PAGE);
+  assert.equal(res.status, 200);
+  assert.match(await res.text(), /Stückliste/);
+  assert.equal((await b.request('/sample/img/logo.svg')).status, 200);
+  assert.equal(logs.filter((l) => l.startsWith('sample:')).length, 1);
+});
+
+test('after a restart with the remote down, the clone of the earlier run is served', async (t) => {
+  const { sites, serverDir, gitServer } = await setup(t);
+  const first = sites.get('sample');
+  assert.equal(first.error, null);
+  await gitServer.close();
+
+  const logs = [];
+  const again = new Sites({ dataDir: serverDir, log: (m) => logs.push(m) });
+  await again.apply([{ name: 'sample', git: first.url, branch: null, dir: null, publish: 'push' }]);
+  const state = again.get('sample');
+  assert.equal(state.branch, 'master'); // read from the clone: the remote cannot be asked
+  assert.equal(state.dir, 'site');
+  assert.equal(state.siteDir, first.siteDir);
+  assert.equal(state.head, first.head);
+  assert.ok(state.error);
+  assert.equal(logs.length, 1);
+  assert.ok(fs.existsSync(path.join(state.siteDir, 'index.html')));
 });
 
 test('a repository without a site folder reports it', async (t) => {

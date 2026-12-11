@@ -77,14 +77,18 @@ export class Sites {
   }
 
   async #refresh(site) {
+    let problem = null;
     try {
-      if (site.head === null) await this.#prepare(site);
+      if (site.head === null) problem = await this.#prepare(site);
       else site.head = (await syncLive(site)).head;
     } catch (error) {
+      // A clone that was served before stays served (siteDir is kept); only
+      // `error` records that it is not current.
       this.#fail(site, error.message);
       return;
     }
     this.#relocate(site);
+    if (problem && !site.error) this.#fail(site, problem);
   }
 
   #relocate(site) {
@@ -97,11 +101,28 @@ export class Sites {
     }
   }
 
+  // Returns a problem to report, when the site could be set up from a clone
+  // of an earlier run although the remote could not be asked.
   async #prepare(site) {
-    site.branch = this.#config.get(site.name).branch ?? await defaultBranch(site.url);
+    let problem = null;
+    site.branch = this.#config.get(site.name).branch;
+    if (site.branch === null) {
+      try {
+        site.branch = await defaultBranch(site.url);
+      } catch (error) {
+        site.branch = await this.#clonedBranch(site).catch(() => null);
+        if (site.branch === null) throw error;
+        problem = error.message;
+      }
+    }
     await this.#dropStaleClone(site);
     await ensureClone(site);
     site.head = (await git(['rev-parse', 'HEAD'], site.repoDir)).trim();
+    return problem;
+  }
+
+  async #clonedBranch(site) {
+    return (await git(['symbolic-ref', '--short', 'HEAD'], site.repoDir)).trim();
   }
 
   // A clone from an earlier run is kept only if it is of this very remote and branch.
@@ -109,7 +130,7 @@ export class Sites {
     if (!fs.existsSync(path.join(site.repoDir, '.git'))) return;
     try {
       const origin = (await git(['remote', 'get-url', 'origin'], site.repoDir)).trim();
-      const branch = (await git(['symbolic-ref', '--short', 'HEAD'], site.repoDir)).trim();
+      const branch = await this.#clonedBranch(site);
       if (origin === site.url && branch === site.branch) return;
     } catch { /* unreadable: start over */ }
     fs.rmSync(site.root, { recursive: true, force: true });

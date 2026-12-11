@@ -27,6 +27,10 @@ const page = (res, status, title, body, headers = {}) => send(res, status,
 const escapeHtml = (s) => String(s).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 
 // The signed-in user with the roles the current settings give them, or null.
+// The path as sent, up to the query. new URL().pathname would resolve ".." and
+// turn "\\" into "/" before any check could see them.
+export const rawPathname = (req) => req.url.split(/[?#]/, 1)[0];
+
 export function identify(req, ctx) {
   const session = readSession(req, ctx.key);
   return session && { ...session, roles: rolesFor(session.groups, ctx.settings().roles) };
@@ -42,7 +46,7 @@ const sameSecret = (given, expected) => {
 // that is this server's own, and, for the JSON API, the session's bearer
 // token. Returns the user, or answers the request itself and returns null.
 export function guard(req, res, ctx) {
-  const api = new URL(req.url, 'http://local').pathname.startsWith(API);
+  const api = rawPathname(req).startsWith(API);
   const user = identify(req, ctx);
   if (!user) {
     if (api) json(res, 401, { error: 'Not signed in' });
@@ -137,21 +141,21 @@ export function createHandler(ctx) {
     page(res, 200, 'Sites', items ? `<ul>${items}</ul>` : '<p>No sites are set up yet.</p>');
   }
 
-  async function site(req, res, url) {
-    const parsed = pathSegments(url.pathname);
+  async function site(req, res, url, pathname) {
+    const parsed = pathSegments(pathname);
     if (parsed.status) return text(res, parsed.status, parsed.status === 400 ? 'Bad path' : 'Not found');
     const [name, ...rest] = parsed.segments;
     const state = sites.get(name);
     if (!state) return text(res, 404, 'Not found');
-    if (rest.length === 0) return redirect(res, 301, `${url.pathname}/${url.search}`);
-    if (state.error || !state.siteDir) return text(res, 503, 'This site is temporarily unavailable.');
+    if (rest.length === 0) return redirect(res, 301, `${pathname}/${url.search}`);
+    if (!state.siteDir) return text(res, 503, 'This site is temporarily unavailable.');
 
     const isDir = rest[rest.length - 1] === '';
     const rel = (isDir ? [...rest.slice(0, -1), 'index.html'] : rest).join('/');
     const file = resolveFile(state.siteDir, rel);
     if (!file) {
       const dir = !isDir && resolveFile(state.siteDir, `${rel}/index.html`);
-      return dir ? redirect(res, 301, `${url.pathname}/${url.search}`) : text(res, 404, 'Not found');
+      return dir ? redirect(res, 301, `${pathname}/${url.search}`) : text(res, 404, 'Not found');
     }
     try {
       await sendFile(req, res, file, { html: isHtml(file) });
@@ -162,10 +166,11 @@ export function createHandler(ctx) {
   }
 
   return async function handle(req, res) {
-    const url = new URL(req.url, 'http://local');
-    const { pathname } = url;
     const method = req.method;
+    const pathname = rawPathname(req);
     try {
+      if (!pathname.startsWith('/')) return text(res, 400, 'Bad request');
+      const url = new URL(req.url, 'http://local');
       if (pathname === '/healthz') return text(res, 200, 'OK');
       if (pathname === '/_pagepolish/login' && method === 'GET') return await login(req, res, url);
       if (pathname === '/_pagepolish/callback' && method === 'GET') return await callback(req, res, url);
@@ -190,7 +195,7 @@ export function createHandler(ctx) {
       }
       if (pathname.startsWith(API)) return json(res, 404, { error: 'Not found' });
       if (pathname === '/') return home(res);
-      return await site(req, res, url);
+      return await site(req, res, url, pathname);
     } catch (error) {
       log(`${method} ${pathname} failed: ${error.stack ?? error}`);
       if (!res.headersSent) text(res, 500, 'Internal error');
