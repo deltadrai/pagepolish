@@ -193,11 +193,11 @@ export function readTree(dir, base = dir) {
 export function browser(base) {
   const jar = new Map();
   const origin = new URL(base).origin;
-  async function request(url, { method = 'GET', headers = {} } = {}) {
+  async function request(url, { method = 'GET', headers = {}, signal } = {}) {
     const target = new URL(url, base);
     const cookie = [...jar].map(([k, v]) => `${k}=${v}`).join('; ');
     const res = await fetch(target, {
-      method, redirect: 'manual', headers: { ...(cookie && target.origin === origin ? { cookie } : {}), ...headers },
+      method, redirect: 'manual', signal, headers: { ...(cookie && target.origin === origin ? { cookie } : {}), ...headers },
     });
     if (target.origin === origin) {
       for (const line of res.headers.getSetCookie()) {
@@ -209,10 +209,10 @@ export function browser(base) {
     }
     return res;
   }
-  async function follow(url) {
-    let res = await request(url);
+  async function follow(url, { signal } = {}) {
+    let res = await request(url, { signal });
     for (let hops = 0; res.status >= 300 && res.status < 400 && hops < 8; hops++) {
-      res = await request(new URL(res.headers.get('location'), new URL(url, base)).toString());
+      res = await request(new URL(res.headers.get('location'), new URL(url, base)).toString(), { signal });
       url = res.url || url;
     }
     return res;

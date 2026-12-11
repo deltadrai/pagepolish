@@ -126,20 +126,26 @@ async function stopAll() {
 // ---- the user and the traffic ----------------------------------------------
 const anna = browser(BASE);
 let token = null;
-const errors = [];
-const noteError = (what) => { if (errors.length < 20) errors.push(what); };
+const errors = []; // the first few, for the report
+let failures = 0;
+// A server that stalls must fail the run, not hang it: every request has a deadline.
+const deadline = () => AbortSignal.timeout(30_000);
+const noteError = (what) => {
+  failures++;
+  if (errors.length < 20) errors.push(what);
+};
 const counts = { comments: 0, folderGets: 0, siteGets: 0, edits: 0, editsSeen: 0 };
 
 async function signIn() {
-  const res = await anna.follow('/soak/');
+  const res = await anna.follow('/soak/', { signal: deadline() });
   if (res.status !== 200) throw new Error(`sign-in left at ${res.status}`);
-  const me = await (await anna.request('/_pagepolish/api/me?path=%2Fsoak%2F')).json();
+  const me = await (await anna.request('/_pagepolish/api/me?path=%2Fsoak%2F', { signal: deadline() })).json();
   token = me.token;
 }
 
 async function get(urlPath, count, expect) {
   try {
-    const res = await anna.request(urlPath);
+    const res = await anna.request(urlPath, { signal: deadline() });
     const body = await res.text();
     counts[count]++;
     if (res.status !== 200) noteError(`GET ${urlPath} -> ${res.status}`);
@@ -162,6 +168,7 @@ async function writeComment(n) {
     // (the browser helper sends no bodies: fetch with its cookie)
     const res = await fetch(`${BASE}/_pagepolish/api/v1/annotate/reviews/live~soak/comments/c${n}`, {
       method: 'PUT',
+      signal: deadline(),
       headers: { cookie: anna.cookie(), Authorization: `Bearer ${token}`, Origin: BASE, 'Content-Type': 'application/json', 'Idempotency-Key': `k${n}` },
       body: JSON.stringify(body),
     });
@@ -223,14 +230,23 @@ function walk(dir, skip = () => false) {
   return { bytes, files };
 }
 
+const childrenOfServer = () => {
+  let n = 0;
+  for (const p of fs.readdirSync('/proc').filter((d) => /^\d+$/.test(d))) {
+    try { if (fs.readFileSync(`/proc/${p}/stat`, 'utf8').split(') ')[1].split(' ')[1] === String(server.pid)) n++; } catch { /* gone */ }
+  }
+  return n;
+};
+
 function sample() {
   const status = fs.readFileSync(`/proc/${server.pid}/status`, 'utf8');
   const rssKb = Number(/VmRSS:\s+(\d+)/.exec(status)[1]);
+  // Children before and after the fds: a git that starts or exits in between
+  // would put or take its pipes, so only a sample with none on both sides is "quiet".
+  const before = childrenOfServer();
   const fds = fs.readdirSync(`/proc/${server.pid}/fd`).length;
-  let children = 0;
-  for (const p of fs.readdirSync('/proc').filter((d) => /^\d+$/.test(d))) {
-    try { if (fs.readFileSync(`/proc/${p}/stat`, 'utf8').split(') ')[1].split(' ')[1] === String(server.pid)) children++; } catch { /* gone */ }
-  }
+  const children = Math.max(before, childrenOfServer());
+  const quiet = before === 0 && children === 0;
   // The state clone holds the comment files (growing by design) and its .git.
   const data = walk(DATA, (abs) => abs === STATE_DIR);
   const stateGit = walk(path.join(STATE_DIR, '.git'));
@@ -246,7 +262,7 @@ function sample() {
     externalKb = Math.round(m.external / 1024);
   } catch { /* not yet */ }
   return {
-    rssKb, heapKb, externalKb, fds, children, bytes: data.bytes, files: data.files, logLines, fetchAge,
+    rssKb, heapKb, externalKb, fds, children, quiet, bytes: data.bytes, files: data.files, logLines, fetchAge,
     stateGitBytes: stateGit.bytes, stateTreeFiles: stateTree.files, comments: counts.comments,
   };
 }
@@ -265,7 +281,7 @@ try {
     }
     throw new Error(`timed out waiting for ${what}`);
   };
-  await until(async () => (await fetch(`${BASE}/healthz`)).ok, 'the server');
+  await until(async () => (await fetch(`${BASE}/healthz`, { signal: deadline() })).ok, 'the server');
   await until(async () => { await signIn(); return true; }, 'sign-in');
   await until(() => fs.existsSync(path.join(SITE_REPO, '.git', 'FETCH_HEAD')), 'the site polls');
   // The first pass over the folder fills its cache; it is not part of the soak.
@@ -304,6 +320,13 @@ try {
     const l = late.filter(keep);
     return e.length && l.length ? median(l.map((s) => s[k])) - median(e.map((s) => s[k])) : 0;
   };
+  // The fd count is compared over quiet samples (no git running) in the first
+  // and last half of the steady phase; with fewer than 3 in either, it was not measured.
+  const quietOf = (xs) => xs.filter((s) => s.quiet);
+  const fdEarly = quietOf(steady.slice(0, Math.ceil(steady.length / 2)));
+  const fdLate = quietOf(steady.slice(Math.ceil(steady.length / 2)));
+  const fdMeasured = fdEarly.length >= 3 && fdLate.length >= 3;
+  const fdGrowth = fdMeasured ? median(fdLate.map((s) => s.fds)) - median(fdEarly.map((s) => s.fds)) : NaN;
   // Resident memory climbs while the allocator warms up, then saw-tooths with the
   // collector: judge it on the second half of the run only, by its lows.
   const half = samples.filter((s) => s.t >= SECONDS / 2);
@@ -316,8 +339,10 @@ try {
     [growth('heapKb') < 1024, `heap after full GC: ${(growth('heapKb') / 1024).toFixed(2)} MiB growth (limit 1)`],
     [growth('externalKb') < 1024, `native (external) memory: ${(growth('externalKb') / 1024).toFixed(2)} MiB growth (limit 1)`],
     [minGrowth('rssKb') < 8 * 1024, `resident memory, second half, lows: ${(minGrowth('rssKb') / 1024).toFixed(1)} MiB growth (limit 8)`],
-    // A running git holds a few pipes: samples taken while one runs are left out.
-    [growth('fds', (s) => s.children === 0) <= 2, `open file descriptors (none of a child's): ${growth('fds', (s) => s.children === 0)} growth`],
+    // A running git holds a few pipes: only samples with no child are compared.
+    [fdMeasured && fdGrowth <= 2, fdMeasured
+      ? `open file descriptors (quiet samples only): ${fdGrowth} growth`
+      : `open file descriptors NOT MEASURED: ${fdEarly.length} and ${fdLate.length} quiet samples in the two halves (3 needed each)`],
     // A git run may be going at the instant of a sample; a leaked one would be in every one.
     [Math.max(...late.map((s) => s.children)) <= 4 && idle === 0,
       `child processes: at most ${Math.max(...late.map((s) => s.children))} while busy, ${idle} once the load stopped`],
@@ -332,7 +357,7 @@ try {
     [commits >= SECONDS / 5, `state flushes pushed ${commits} commits to the remote (at least ${Math.ceil(SECONDS / 5)})`],
     [counts.comments >= SECONDS * 0.9, `comments written: ${counts.comments}`],
     [counts.edits > 0 && counts.editsSeen === counts.edits, `folder edits served after 3 s: ${counts.editsSeen} of ${counts.edits}`],
-    [errors.length === 0, `requests that failed: ${errors.length}${errors.length ? ` (${errors.slice(0, 3).join('; ')})` : ''} of ${counts.folderGets + counts.siteGets + counts.comments}`],
+    [failures === 0, `requests that failed (30 s deadline each): ${failures}${errors.length ? ` (${errors.slice(0, 3).join('; ')})` : ''} of ${counts.folderGets + counts.siteGets + counts.comments}`],
   ];
   for (const [ok, label] of results) console.log(`${ok ? 'ok  ' : 'FAIL'} ${label}`);
   failed = results.filter(([ok]) => !ok).length;
