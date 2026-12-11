@@ -134,108 +134,78 @@ export async function diffWorkdir(dir, snapshot) {
 // browser or pulls in something from elsewhere. Git rounds carry a warning,
 // folder edits are refused (spec 6.6, 6.8). The check errs on the side of
 // "risky": a false alarm costs a manual edit, a miss publishes a script.
+// There is no HTML parsing to fool: the text is decoded, lowercased and
+// squashed, then risky tokens are counted. Everything here is linear in the
+// text (the agent writes it).
 
 const SCRIPT_FILE = /\.[cm]?js$/i;
 const SCRIPT_REGION = /<script\b[\s\S]*?(?:<\/script\s*>|$)/gi;
-const URL_TAIL = `[^\\s"'()<>]*`;
-const SLASHES = '[/\\\\]{2}'; // browsers read "/\" as "//" too
 
-// Matched in the normalised text; a match carries enough of its target (a
-// URL, a javascript: body) that changing the target counts as adding one.
-// Every pattern is linear in the text (the agent writes it).
-export const RISKY_PATTERNS = [
-  /<script\b/gi,
-  /<iframe\b/gi,
-  /<frame/gi, // frame, frameset
-  /<object\b/gi,
-  /<embed\b/gi,
-  /<base\b/gi,
-  /<form\b/gi,
-  /srcdoc\s*=/gi,
-  /j\s*a\s*v\s*a\s*s\s*c\s*r\s*i\s*p\s*t\s*:[^"'>]*/gi,
-  new RegExp(`\\b[a-z][a-z0-9+.-]{0,31}:${SLASHES}${URL_TAIL}`, 'gi'), // http(s)://, ftp://, …
-  new RegExp(`=\\s*["']?\\s*${SLASHES}${URL_TAIL}`, 'g'), // protocol-relative attribute value
-  new RegExp(`url\\(\\s*["']?\\s*${SLASHES}${URL_TAIL}`, 'gi'),
-  new RegExp(`@import\\s*["']\\s*${SLASHES}${URL_TAIL}`, 'gi'),
+// Counted in the squashed text: any count going up is risky.
+export const RISKY_TOKENS = ['<script', '<iframe', '<frame', '<object', '<embed', '<base', '<form', '<meta', '<link', 'srcdoc'];
+// A scheme only starts where no scheme character comes before it ("views:" is
+// not "ws:"); browsers strip the whitespace and controls squashing deletes.
+const SCHEME = String.raw`(?<![a-z0-9+.\-])(?:javascript|vbscript|https?|wss?|ftp):|(?<![a-z0-9+.\-])data:text/html`;
+const RISKY_COUNTED = [new RegExp(SCHEME, 'g'), /[/\\]{2}/g]; // "/\" is "//" to a browser
+
+// Compared as a multiset in the collapsed text, so changing a handler's code
+// or a link's target counts as adding one.
+const TAIL = `[^\\s"'()<>]*`;
+const RISKY_TARGETS = [
+  /(?<=[\s/"'])on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'>]*)/g,
+  new RegExp(`(?:${SCHEME})${TAIL}`, 'g'),
+  new RegExp(`[/\\\\]{2}${TAIL}`, 'g'),
 ];
 
-// Inside one tag (see tags()).
-const HANDLER = /(?<=[\s/"'])on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'>]*)/gi;
-const META_REFRESH = /^<meta\b/i;
-const REFRESH = /http-equiv\s*=\s*["']?\s*refresh/i;
-const LINK = /^<link\b/i;
-const REL = /\brel\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]*))/gi;
-const imports = (tag) => [...tag.matchAll(REL)].some((m) => /\bimport\b/i.test(m[1] ?? m[2] ?? m[3]));
+const NAMED = { colon: ':', tab: '\t', newline: '\n', sol: '/', bsol: '\\', lpar: '(', rpar: ')', quot: '"', apos: "'", lt: '<', gt: '>', amp: '&' };
+const codePoint = (n, fallback) => (n <= 0x10ffff ? String.fromCodePoint(n) : fallback);
 
-// The tags of `text` in one pass: from "<" + letter to the next ">" outside
-// quotes (an unterminated quote runs to the end, as in a browser).
-function tags(text) {
-  const out = [];
-  const lower = text.toLowerCase();
-  for (let i = lower.indexOf('<'); i !== -1; i = lower.indexOf('<', i)) {
-    const next = lower.charCodeAt(i + 1);
-    if (!(next >= 97 && next <= 122)) {
-      i++;
-      continue;
-    }
-    let j = i + 2;
-    let quote = null;
-    for (; j < text.length; j++) {
-      const c = text[j];
-      if (quote) {
-        if (c === quote) quote = null;
-      } else if (c === '"' || c === "'") {
-        quote = c;
-      } else if (c === '>') {
-        break;
-      }
-    }
-    out.push(text.slice(i, j + 1));
-    i = j + 1;
-  }
-  return out;
-}
-
-const NAMED = { colon: ':', tab: '\t', newline: '\n', sol: '/', bsol: '\\', lpar: '(', rpar: ')' };
-
-// What a browser would see: character references and percent escapes
-// decoded (not &lt; and &gt;, which only ever make text), whitespace and
-// control characters collapsed to one space.
-function normalise(text) {
-  return text
+// What a browser may make of the text: character references, percent
+// escapes and (with `css`) CSS escapes decoded, lowercased.
+function decode(text, css) {
+  let t = text
     .replace(/&#x([0-9a-f]+);?|&#(\d+);?|&([a-z]+);/gi, (m, hex, dec, name) => {
       if (name !== undefined) return NAMED[name.toLowerCase()] ?? m;
-      const cp = hex !== undefined ? parseInt(hex, 16) : Number(dec);
-      return cp <= 0x10ffff ? String.fromCodePoint(cp) : m;
+      return codePoint(hex !== undefined ? parseInt(hex, 16) : Number(dec), m);
     })
-    .replace(/%([0-9a-f]{2})/gi, (_, h) => String.fromCharCode(parseInt(h, 16)))
-    .replace(/[\s\u0000-\u001f]+/g, ' ');
+    .replace(/%([0-9a-f]{2})/gi, (_, h) => String.fromCharCode(parseInt(h, 16)));
+  if (css) t = t.replace(/\\([0-9a-f]{1,6})[ \t\n\r\f]?|\\([^0-9a-f\r\n\f])/gi, (m, hex, ch) => (hex !== undefined ? codePoint(parseInt(hex, 16), m) : ch));
+  return t.toLowerCase();
 }
 
-// Every risky match: the patterns, plus per tag each event handler attribute
-// (with its code), a refresh <meta> and an import <link>.
-function riskyMatches(text) {
-  const out = [];
-  for (const re of RISKY_PATTERNS) out.push(...(text.match(re) ?? []));
-  for (const tag of tags(text)) {
-    out.push(...(tag.match(HANDLER) ?? []));
-    if (META_REFRESH.test(tag) && REFRESH.test(tag)) out.push(tag);
-    if (LINK.test(tag) && imports(tag)) out.push(tag);
-  }
-  return out;
+const SPACE = /[\s\u0000-\u001f\u007f-\u009f]+/g;
+
+function count(text, token) {
+  let n = 0;
+  for (let i = text.indexOf(token); i !== -1; i = text.indexOf(token, i + token.length)) n++;
+  return n;
 }
 
-const tally = (list) => list.reduce((m, x) => m.set(x, (m.get(x) ?? 0) + 1), new Map());
+// Every count and target of one reading of the text, as "kind:value" -> n.
+function riskyTally(text, css) {
+  const decoded = decode(text, css);
+  const squashed = decoded.replace(SPACE, '');
+  const collapsed = decoded.replace(SPACE, ' ');
+  const tally = new Map();
+  const add = (key, n = 1) => tally.set(key, (tally.get(key) ?? 0) + n);
+  for (const token of RISKY_TOKENS) add(`count:${token}`, count(squashed, token));
+  RISKY_COUNTED.forEach((re, i) => add(`count:${i}`, (squashed.match(re) ?? []).length));
+  for (const re of RISKY_TARGETS) for (const m of collapsed.match(re) ?? []) add(`target:${m}`);
+  return tally;
+}
 
 // True when the change of `file` from `before` to `after` is risky: a script
-// file changed, a <script> element changed or was added, or a risky match
-// occurs more often than before.
+// file changed, a <script> element changed or was added, a risky token occurs
+// more often, or a handler or URL target is new. Read twice, with and
+// without CSS escapes decoded ("\2f" is "/" in CSS, "/\e" is "//" in a URL).
 export function isRisky(file, before, after) {
   if (before === after) return false;
   if (SCRIPT_FILE.test(file)) return true;
   const regions = (text) => text.match(SCRIPT_REGION) ?? [];
   if (JSON.stringify(regions(before)) !== JSON.stringify(regions(after))) return true;
-  const old = tally(riskyMatches(normalise(before)));
-  for (const [match, n] of tally(riskyMatches(normalise(after)))) if (n > (old.get(match) ?? 0)) return true;
+  for (const css of [false, true]) {
+    const old = riskyTally(before, css);
+    for (const [key, n] of riskyTally(after, css)) if (n > (old.get(key) ?? 0)) return true;
+  }
   return false;
 }

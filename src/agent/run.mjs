@@ -10,6 +10,7 @@
 // the group (setsid), so after a round under the agent's own uid every
 // process of that uid is killed, and the round fails unless they are gone:
 // nothing of the agent may still run while its workdir is compared and used.
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -376,22 +377,40 @@ export function makeAgentRunner({ settings, ids, unsafeSameUser, home, workBase,
   }
   ensureDir(home, 0o2770);
   ensureDir(runsDir, 0o700);
+  // One exclusive section at a time per installation: a caller prepares,
+  // runs, compares, applies and discards inside one, so no other workdir
+  // exists while an agent runs (the agent's home records each round's cwd).
+  const section = new AsyncLocalStorage();
   let queue = Promise.resolve();
+  const outside = (what) => (section.getStore()?.open ? null : Promise.reject(new Error(`${what} must be called inside exclusive()`)));
   return {
     ready,
     reason: ready ? null : 'agent user not available',
-    prepare: ({ from, files }) => prepareWorkdir({ base: workBase, from, files }),
-    run({ workdir, prompt, sessionId = null, runName }) {
-      if (!ready) return Promise.reject(new Error('agent user not available'));
-      if (typeof runName !== 'string' || !RUN_NAME.test(runName)) return Promise.reject(new Error(`invalid run name: ${JSON.stringify(runName)}`));
-      const job = queue.then(() => {
-        if (!ids) log('UNSAFE: the agent runs as the server\'s own user (PAGEPOLISH_UNSAFE_SAME_USER); it can read the server\'s files and secrets');
-        return runAgent({
-          agent: settings(), workdir, prompt, sessionId, runDir: path.join(runsDir, runName), home, uid: ids?.uid ?? null, gid: ids?.gid ?? null,
-        });
+    exclusive(fn) {
+      if (section.getStore()?.open) return Promise.resolve().then(fn); // already inside
+      const job = queue.then(async () => {
+        const token = { open: true };
+        try {
+          return await section.run(token, fn);
+        } finally {
+          token.open = false;
+        }
       });
       queue = job.catch(() => {});
       return job;
+    },
+    prepare({ from, files }) {
+      return outside('prepare') ?? prepareWorkdir({ base: workBase, from, files });
+    },
+    run({ workdir, prompt, sessionId = null, runName }) {
+      const refused = outside('run');
+      if (refused) return refused;
+      if (!ready) return Promise.reject(new Error('agent user not available'));
+      if (typeof runName !== 'string' || !RUN_NAME.test(runName)) return Promise.reject(new Error(`invalid run name: ${JSON.stringify(runName)}`));
+      if (!ids) log('UNSAFE: the agent runs as the server\'s own user (PAGEPOLISH_UNSAFE_SAME_USER); it can read the server\'s files and secrets');
+      return runAgent({
+        agent: settings(), workdir, prompt, sessionId, runDir: path.join(runsDir, runName), home, uid: ids?.uid ?? null, gid: ids?.gid ?? null,
+      });
     },
     // Best-effort removal of a workdir made by prepare; never throws.
     async discard(dir) {

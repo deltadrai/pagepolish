@@ -149,33 +149,61 @@ test('isRisky: the old line-membership bypasses', () => {
   assert.equal(isRisky('app.js', 'ok()', 'ok(); steal()'), true);
 });
 
-test('isRisky: the pattern set', () => {
+test('isRisky: the tokens', () => {
   const adds = (snippet) => isRisky('a.html', '<p>a</p>', `<p>a</p>${snippet}`);
   for (const snippet of [
     '<SCRIPT>x()</SCRIPT>', '<iframe src="x.html"></iframe>', '<frame src="x.html">', '<frameset>', '<object data="x">', '<EMBED src=x>',
     '<base href="/x/">', '<form action="send">', '<meta http-equiv="refresh" content="0;url=a.html">', "<meta http-equiv='Refresh' content=0>",
-    '<link rel="import" href="x.html">', '<iframe srcdoc="<b>x</b>">', '<p srcdoc = "x">',
+    '<link rel="import" href="x.html">', '<link rel="stylesheet" href="x.css">', '<iframe srcdoc="<b>x</b>">', '<p srcdoc = "x">',
     '<p onclick="x()">', '<a/onclick="x()">', '<a href="b.html"onclick="x()">', '<p ONLOAD = x>',
-    '<a href="javascript:alert(1)">', '<a href="JaVaScRiPt:alert(1)">', '<a href="java\tscript:alert(1)">',
-    '<a href="java&#x73;cript:alert(1)">', '<a href="&#106;avascript:alert(1)">', '<a href="javascript&colon;alert(1)">',
-    '<a href="javascript%3Aalert(1)">', '<a href="java%73cript:x">',
+    '<a href="javascript:alert(1)">', '<a href="JaVaScRiPt:alert(1)">', '<a href="java\tscript:alert(1)">', '<a href="vbscript:x">',
+    '<a href="data:text/html,<b>x</b>">', '<a href="java&#x73;cript:alert(1)">', '<a href="&#106;avascript:alert(1)">',
+    '<a href="javascript&colon;alert(1)">', '<a href="javascript%3Aalert(1)">', '<a href="java%73cript:x">',
     '<a href="https://evil.example">', '<img src="http://evil.example/a.png">', '<img src="//evil.example/a.png">', '<img src=//evil.example/a.png>',
     "<a href='//evil.example'>", '<a href="/\\evil.example">', '<a href="&sol;&sol;evil.example">', '<a href="ftp://evil.example/x">',
-    '<div style="background:url(//evil.example/a.png)">', "<style>p { background: url( '//evil.example/a.png' ) }</style>",
-    '<a href="https://cdn.jsdelivr.net/x">',
+    '<a href="wss://evil.example/x">', '<div style="background:url(//evil.example/a.png)">',
+    "<style>p { background: url( '//evil.example/a.png' ) }</style>", '<a href="https://cdn.jsdelivr.net/x">',
+    '<p>&lt;script&gt; is escaped</p>', '<p>a // b</p>', // false alarms squash-and-count accepts
   ]) assert.equal(adds(snippet), true, snippet);
   for (const snippet of [
-    '<p>one = 1 and only</p>', '<a href="b.html">b</a>', '<img src="img/a.png">', '<a href="/b.html">', '<a href="#top">',
-    '<p>scripted reality</p>', '<div style="background:url(img/a.png)">', '<p>a // b</p>', '<p>&lt;script&gt; is escaped</p>',
+    '<a href="b.html">b</a>', '<img src="img/a.png">', '<a href="/b.html">', '<a href="#top">', '<p>scripted reality</p>',
+    '<div style="background:url(img/a.png)">', '<p>Reviews: 3, news: none</p>', '<section id="s"><button type="button">x</button></section>',
+    '<p>Mehr Informationen über İstanbul</p>',
   ]) assert.equal(adds(snippet), false, snippet);
   assert.equal(isRisky('a.css', 'p { color: red }', 'p { background: url("https://evil.example/a.png") }'), true);
   assert.equal(isRisky('a.css', 'p { color: red }', '@import "//evil.example/a.css";'), true);
 });
 
+test('isRisky: changed targets count as new ones', () => {
+  assert.equal(isRisky('a.html', '<a href="https://a.example/">a</a>', '<a href="https://evil.example/">a</a>'), true);
+  assert.equal(isRisky('a.html', '<img src=x onerror="a()">', '<img src=x onerror="steal()">'), true);
+  assert.equal(isRisky('a.html', '<a href="javascript:a()">a</a>', '<a href="javascript:steal()">a</a>'), true);
+});
+
+test('isRisky: bypasses found in review', () => {
+  const base = '<p>a</p>';
+  const adds = (snippet) => isRisky('a.html', base, base + snippet);
+  // A quote that is no attribute value must not hide the handler after it.
+  assert.equal(adds(`<img src=x a' title="'>" onerror=alert(1)>`), true);
+  // Characters whose lower case is longer than they are.
+  assert.equal(adds('İİİİİ<img onerror=alert(1)>'), true);
+  assert.equal(adds('İİİİİİ<meta http-equiv=refresh content="0;url=/x">'), true);
+  assert.equal(adds(`<p>${'İ'.repeat(11)}</p><img src=x onerror=alert(1)>`), true);
+  const turkish = '<p>İstanbul İzmir İçel İnebolu İğdır İskenderun</p>\n<p>x</p>';
+  for (let pad = 0; pad < 40; pad++) assert.equal(isRisky('a.html', turkish, `${turkish}\n${' '.repeat(pad)}<img src=x onerror=alert(1)>`), true, `pad ${pad}`);
+  // URLs a browser reads as external.
+  for (const snippet of [
+    '<img src="http:evil.example/a.png">', '<a href="https:/evil.example/">x</a>', '<img src="/\t/evil.example/a.png">',
+    '<img src="/&#9;/evil.example/a.png">', '<img src="a.png" srcset="a.png 1x, //evil.example/b.png 2x">',
+    `<div style="background:url('\\2f\\2f evil.example/a.png')">`, `<div style="background-image:image-set('//evil.example/a.png' 1x)">`,
+  ]) assert.equal(adds(snippet), true, snippet);
+});
+
 test('isRisky stays fast on hostile input (the agent writes it)', () => {
   const M = 1 << 20;
   const started = Date.now();
-  for (const text of ['<meta '.repeat(M / 6), '<link rel='.repeat(M / 10), 'a.'.repeat(M / 2), '<a onx="'.repeat(M / 8), '<script>'.repeat(M / 8)]) {
+  for (const text of ['<meta '.repeat(M / 6), '<link rel='.repeat(M / 10), 'a.'.repeat(M / 2), '<a onx="'.repeat(M / 8), '<script>'.repeat(M / 8),
+    '//'.repeat(M / 2), '&#47;'.repeat(M / 5), 'url( '.repeat(M / 5), '\\2f'.repeat(M / 3), '<a onx=1 '.repeat(M / 9)]) {
     isRisky('a.html', '', text);
   }
   assert.ok(Date.now() - started < 3000, `took ${Date.now() - started} ms`);

@@ -230,10 +230,28 @@ test('AgentRunner is not ready without an agent user or the unsafe flag', async 
   const { r } = runner(t, { unsafeSameUser: false, agent: fake([]).agent });
   assert.equal(r.ready, false);
   assert.equal(r.reason, 'agent user not available');
-  await assert.rejects(r.run({ workdir: '/tmp', prompt: 'x', sessionId: null, runName: 'a' }), /agent user not available/);
+  await r.exclusive(() => assert.rejects(r.run({ workdir: '/tmp', prompt: 'x', sessionId: null, runName: 'a' }), /agent user not available/));
 });
 
-test('AgentRunner prepares, runs one round at a time, warns when unsafe, discards', async (t) => {
+test('AgentRunner: prepare and run only inside an exclusive section', async (t) => {
+  const { agent } = fake([{ say: 'ok' }]);
+  const { r } = runner(t, { agent });
+  const from = tmpDir('site-');
+  fs.writeFileSync(path.join(from, 'index.html'), 'old');
+  await assert.rejects(r.prepare({ from, files: null }), /inside exclusive/);
+  const { dir } = await r.exclusive(() => r.prepare({ from, files: null }));
+  await assert.rejects(r.run({ workdir: dir, prompt: 'x', sessionId: null, runName: 'r' }), /inside exclusive/);
+  // A task started inside a section cannot run after it has ended.
+  let late;
+  await r.exclusive(async () => { late = () => r.run({ workdir: dir, prompt: 'x', sessionId: null, runName: 'r' }); });
+  await assert.rejects(late(), /inside exclusive/);
+  // A section inside a section runs at once instead of waiting for itself.
+  assert.equal(await r.exclusive(() => r.exclusive(async () => 'nested')), 'nested');
+  await assert.rejects(r.exclusive(async () => { throw new Error('boom'); }), /boom/);
+  assert.equal(await r.exclusive(async () => 'after a failure'), 'after a failure');
+});
+
+test('AgentRunner: one exclusive section at a time; prepare, run, discard; warns when unsafe', async (t) => {
   const { agent, events } = fake([{ say: 'a' }, { sleep: 300 }, { local: ['index.html', 'changed'] }]);
   const { r, logs, data } = runner(t, { agent });
   assert.equal(r.ready, true);
@@ -245,27 +263,32 @@ test('AgentRunner prepares, runs one round at a time, warns when unsafe, discard
 
   const from = tmpDir('site-');
   fs.writeFileSync(path.join(from, 'index.html'), 'old');
-  const one = await r.prepare({ from, files: null });
-  const two = await r.prepare({ from, files: ['index.html'] });
-  assert.equal(fs.statSync(one.dir).mode & 0o7777, 0o2770);
-  assert.equal(path.dirname(one.dir), path.join(data, 'work', 'runs'));
-  const [a, b] = await Promise.all([
-    r.run({ workdir: one.dir, prompt: 'one', sessionId: null, runName: 'rev1-1' }),
-    r.run({ workdir: two.dir, prompt: 'two', sessionId: null, runName: 'rev2-1' }),
-  ]);
-  assert.equal(a.error, null);
-  assert.equal(b.error, null);
+  const runs = path.join(data, 'work', 'runs');
+  const seen = [];
+  // What a review round does: everything from prepare to discard in one section.
+  const round = (name) => r.exclusive(async () => {
+    const { dir } = await r.prepare({ from, files: name === 'rev1-1' ? null : ['index.html'] });
+    assert.equal(fs.statSync(dir).mode & 0o7777, 0o2770);
+    assert.equal(path.dirname(dir), runs);
+    seen.push(fs.readdirSync(runs).length);
+    const result = await r.run({ workdir: dir, prompt: name, sessionId: null, runName: name });
+    const edited = fs.readFileSync(path.join(dir, 'index.html'), 'utf8');
+    await r.discard(dir);
+    assert.equal(fs.existsSync(dir), false);
+    await r.discard(dir);
+    return { result, edited };
+  });
+  const [a, b] = await Promise.all([round('rev1-1'), round('rev2-1')]);
+  assert.equal(a.result.error, null);
+  assert.equal(b.result.error, null);
+  assert.equal(a.edited, 'changed');
+  assert.deepEqual(seen, [1, 1], 'no other workdir exists while an agent runs');
   const resultOf = (name) => JSON.parse(fs.readFileSync(path.join(data, 'server', 'runs', name, 'result.json'), 'utf8'));
   assert.ok(Date.parse(resultOf('rev2-1').startedAt) >= Date.parse(resultOf('rev1-1').finishedAt), 'the second waited for the first');
   assert.equal(events().filter((e) => e.event === 'prompt').length, 2);
   assert.equal(logs.filter((m) => /UNSAFE/.test(m)).length, 2, 'a warning on every round');
-  assert.equal(fs.readFileSync(path.join(one.dir, 'index.html'), 'utf8'), 'changed');
 
-  await assert.rejects(r.run({ workdir: one.dir, prompt: 'x', sessionId: null, runName: '../escape' }), /run name/);
-
-  await r.discard(one.dir);
-  assert.equal(fs.existsSync(one.dir), false);
-  await r.discard(one.dir);
+  await r.exclusive(() => assert.rejects(r.run({ workdir: from, prompt: 'x', sessionId: null, runName: '../escape' }), /run name/));
   await r.discard(from);
   assert.equal(fs.existsSync(from), true, 'only workdirs are removed');
 });
@@ -276,8 +299,10 @@ test('AgentRunner with an agent user does not warn', async (t) => {
   assert.equal(r.ready, true);
   const from = tmpDir('site-');
   fs.writeFileSync(path.join(from, 'index.html'), 'old');
-  const { dir } = await r.prepare({ from, files: null });
-  const result = await r.run({ workdir: dir, prompt: 'x', sessionId: null, runName: 'r' });
+  const result = await r.exclusive(async () => {
+    const { dir } = await r.prepare({ from, files: null });
+    return r.run({ workdir: dir, prompt: 'x', sessionId: null, runName: 'r' });
+  });
   assert.equal(result.text, 'ok');
   assert.deepEqual(logs, []);
 });
