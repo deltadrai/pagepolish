@@ -1,0 +1,200 @@
+// HTTP. Everything but /healthz and the sign-in routes needs a session.
+//   /healthz                      liveness, no login
+//   /_pagepolish/login|callback   OIDC sign-in
+//   /_pagepolish/logout           POST
+//   /_pagepolish/api/…            JSON API (401 without a session)
+//   /                             the sites the user may view
+//   /<site>/<path>                the live site, with the bar injected
+import crypto from 'node:crypto';
+import { clearLoginCookie } from './oidc.mjs';
+import { BASE_HEADERS, isHtml, resolveFile, sendFile } from './serve.mjs';
+import { clearSessionCookie, readSession, rolesFor, sessionCookie } from './session.mjs';
+
+const API = '/_pagepolish/api/';
+const NO_STORE = { 'Cache-Control': 'no-store' };
+
+function send(res, status, body, headers = {}) {
+  res.writeHead(status, { ...BASE_HEADERS, ...headers });
+  res.end(body);
+}
+const text = (res, status, body) => send(res, status, body, { 'Content-Type': 'text/plain; charset=utf-8', ...NO_STORE });
+const json = (res, status, value) => send(res, status, JSON.stringify(value), { 'Content-Type': 'application/json; charset=utf-8', ...NO_STORE });
+const redirect = (res, status, location, headers = {}) => send(res, status, '', { Location: location, ...NO_STORE, ...headers });
+const page = (res, status, title, body, headers = {}) => send(res, status,
+  `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeHtml(title)}</title></head><body><h1>${escapeHtml(title)}</h1>${body}</body></html>`,
+  { 'Content-Type': 'text/html; charset=utf-8', ...NO_STORE, ...headers });
+
+const escapeHtml = (s) => String(s).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+
+// The signed-in user with the roles the current settings give them, or null.
+export function identify(req, ctx) {
+  const session = readSession(req, ctx.key);
+  return session && { ...session, roles: rolesFor(session.groups, ctx.settings().roles) };
+}
+
+const sameSecret = (given, expected) => {
+  const a = Buffer.from(given);
+  const b = Buffer.from(expected);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+};
+
+// The one check every non-GET route passes first: a valid session, an Origin
+// that is this server's own, and, for the JSON API, the session's bearer
+// token. Returns the user, or answers the request itself and returns null.
+export function guard(req, res, ctx) {
+  const api = new URL(req.url, 'http://local').pathname.startsWith(API);
+  const user = identify(req, ctx);
+  if (!user) {
+    if (api) json(res, 401, { error: 'Not signed in' });
+    else text(res, 403, 'Not signed in');
+    return null;
+  }
+  if (req.headers.origin !== ctx.env.origin) {
+    if (api) json(res, 403, { error: 'Cross-origin request refused' });
+    else text(res, 403, 'Cross-origin request refused');
+    return null;
+  }
+  if (api) {
+    const bearer = /^Bearer (.+)$/.exec(req.headers.authorization ?? '');
+    if (!bearer || !sameSecret(bearer[1], user.token)) {
+      json(res, 401, { error: 'Missing or wrong bearer token' });
+      return null;
+    }
+  }
+  return user;
+}
+
+// The path split into decoded segments, or a status to answer with. A segment
+// that is a dot segment, a dotfile, or hides a separator or NUL is a 404;
+// only the last segment may be empty (a directory).
+function pathSegments(pathname) {
+  const segments = [];
+  try {
+    for (const raw of pathname.split('/').slice(1)) segments.push(decodeURIComponent(raw));
+  } catch {
+    return { status: 400 };
+  }
+  const last = segments.length - 1;
+  const bad = segments.some((s, i) => (s === '' ? i !== last : s.startsWith('.') || /[/\\\0]/.test(s)));
+  return bad ? { status: 404 } : { segments };
+}
+
+export function createHandler(ctx) {
+  const { env, key, oidc, sites } = ctx;
+  const log = ctx.log ?? ((message) => console.error(`[pagepolish] ${message}`));
+  const secure = env.publicUrl.protocol === 'https:';
+
+  // Discovery happens on first use and is cached once it succeeded.
+  let discovered = false;
+  let discovering = null;
+  async function discover() {
+    if (discovered) return;
+    discovering ??= oidc.discover().then(() => { discovered = true; }).finally(() => { discovering = null; });
+    await discovering;
+  }
+  async function ensureOidc(res) {
+    try {
+      await discover();
+      return true;
+    } catch (error) {
+      log(`sign-in is unavailable: ${error.message}`);
+      text(res, 503, 'Sign-in is temporarily unavailable. Please try again in a moment.');
+      return false;
+    }
+  }
+
+  async function login(req, res, url) {
+    if (!(await ensureOidc(res))) return;
+    const { location, cookie } = oidc.startLogin(url.searchParams.get('next') ?? '/');
+    redirect(res, 302, location, { 'Set-Cookie': cookie });
+  }
+
+  async function callback(req, res, url) {
+    if (!(await ensureOidc(res))) return;
+    try {
+      const { user, returnTo } = await oidc.finishLogin(url.searchParams, req.headers.cookie);
+      // Only groups that matter for some role go into the cookie, which has to stay small.
+      const { roles } = ctx.settings();
+      const relevant = new Set([...roles.view, ...roles.comment, ...roles.edit]);
+      const groups = user.groups.filter((g) => relevant.has(g));
+      const token = crypto.randomBytes(24).toString('base64url');
+      const session = sessionCookie({ ...user, groups, token }, key, { secure, hours: env.sessionHours });
+      redirect(res, 303, returnTo, { 'Set-Cookie': [session, clearLoginCookie(secure)] });
+    } catch (error) {
+      log(`sign-in failed: ${error.message}`);
+      page(res, 400, 'Sign-in failed', '<p>The sign-in could not be completed.</p><p><a href="/_pagepolish/login?next=/">Try again</a></p>',
+        { 'Set-Cookie': clearLoginCookie(secure) });
+    }
+  }
+
+  function logout(req, res) {
+    if (!guard(req, res, ctx)) return;
+    redirect(res, 303, '/', { 'Set-Cookie': clearSessionCookie(secure) });
+  }
+
+  function home(res) {
+    const items = sites.list().map((s) => `<li><a href="/${encodeURIComponent(s.name)}/">${escapeHtml(s.name)}</a></li>`).join('');
+    page(res, 200, 'Sites', items ? `<ul>${items}</ul>` : '<p>No sites are set up yet.</p>');
+  }
+
+  async function site(req, res, url) {
+    const parsed = pathSegments(url.pathname);
+    if (parsed.status) return text(res, parsed.status, parsed.status === 400 ? 'Bad path' : 'Not found');
+    const [name, ...rest] = parsed.segments;
+    const state = sites.get(name);
+    if (!state) return text(res, 404, 'Not found');
+    if (rest.length === 0) return redirect(res, 301, `${url.pathname}/${url.search}`);
+    if (state.error || !state.siteDir) return text(res, 503, 'This site is temporarily unavailable.');
+
+    const isDir = rest[rest.length - 1] === '';
+    const rel = (isDir ? [...rest.slice(0, -1), 'index.html'] : rest).join('/');
+    const file = resolveFile(state.siteDir, rel);
+    if (!file) {
+      const dir = !isDir && resolveFile(state.siteDir, `${rel}/index.html`);
+      return dir ? redirect(res, 301, `${url.pathname}/${url.search}`) : text(res, 404, 'Not found');
+    }
+    try {
+      await sendFile(req, res, file, { html: isHtml(file) });
+    } catch (error) {
+      if (error.code === 'ENOENT') return text(res, 404, 'Not found');
+      throw error;
+    }
+  }
+
+  return async function handle(req, res) {
+    const url = new URL(req.url, 'http://local');
+    const { pathname } = url;
+    const method = req.method;
+    try {
+      if (pathname === '/healthz') return text(res, 200, 'OK');
+      if (pathname === '/_pagepolish/login' && method === 'GET') return await login(req, res, url);
+      if (pathname === '/_pagepolish/callback' && method === 'GET') return await callback(req, res, url);
+      if (pathname === '/_pagepolish/logout' && method === 'POST') return logout(req, res);
+
+      const read = method === 'GET' || method === 'HEAD';
+      if (!read) {
+        // Routes for other methods arrive with the features that need them;
+        // they all begin with guard().
+        if (!guard(req, res, ctx)) return;
+        return text(res, 405, 'Method not allowed');
+      }
+
+      const user = identify(req, ctx);
+      if (!user) {
+        if (pathname.startsWith(API)) return json(res, 401, { error: 'Not signed in' });
+        return redirect(res, 302, `/_pagepolish/login?next=${encodeURIComponent(req.url)}`);
+      }
+      if (!user.roles.view) {
+        if (pathname.startsWith(API)) return json(res, 403, { error: 'No access' });
+        return page(res, 403, 'No access', '<p>Your account is not allowed to view these sites.</p>');
+      }
+      if (pathname.startsWith(API)) return json(res, 404, { error: 'Not found' });
+      if (pathname === '/') return home(res);
+      return await site(req, res, url);
+    } catch (error) {
+      log(`${method} ${pathname} failed: ${error.stack ?? error}`);
+      if (!res.headersSent) text(res, 500, 'Internal error');
+      else res.destroy();
+    }
+  };
+}

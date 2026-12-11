@@ -1,0 +1,110 @@
+// pagepolish: loads the configuration, opens the state repository, mirrors the
+// sites and serves them. Layout under PAGEPOLISH_DATA_DIR/server: state/ (the
+// state clone), sites/<name>/ (site clones), session.key, git-credentials.
+import http from 'node:http';
+import path from 'node:path';
+import { ConfigError, loadEnv, parseSettings } from './src/config.mjs';
+import { configureGit } from './src/git.mjs';
+import { createHandler } from './src/http.mjs';
+import { Oidc } from './src/oidc.mjs';
+import { loadOrCreateKey } from './src/session.mjs';
+import { Sites } from './src/sites.mjs';
+import { StateRepo } from './src/state.mjs';
+
+const log = (message) => console.error(`[pagepolish] ${message}`);
+const fatal = (message) => {
+  log(message);
+  process.exit(1);
+};
+
+function loadSettings(state) {
+  const text = state.settingsText();
+  if (text === null) throw new ConfigError('pagepolish.toml is missing from the state repository');
+  return parseSettings(text);
+}
+
+let env;
+try {
+  env = loadEnv();
+} catch (error) {
+  if (error instanceof ConfigError) fatal(error.message);
+  throw error;
+}
+
+configureGit({ dataDir: env.dataDir, credentials: env.gitCredentials, author: env.gitAuthor });
+const serverDir = path.join(path.resolve(env.dataDir), 'server');
+
+const state = new StateRepo({ url: env.stateRepo, dir: path.join(serverDir, 'state'), pushSeconds: env.statePushSeconds });
+try {
+  await state.open();
+} catch (error) {
+  fatal(`cannot open the state repository: ${error.message}`);
+}
+
+let settings;
+try {
+  settings = loadSettings(state);
+} catch (error) {
+  if (error instanceof ConfigError) fatal(`${error.message}; the server does not start without a valid pagepolish.toml in the state repository`);
+  throw error;
+}
+
+const key = loadOrCreateKey(path.join(serverDir, 'session.key'));
+const oidc = new Oidc({
+  issuer: env.oidc.issuer,
+  clientId: env.oidc.clientId,
+  clientSecret: env.oidc.clientSecret,
+  redirectUri: `${env.origin}/_pagepolish/callback`,
+  groupsClaim: env.oidc.groupsClaim,
+  key,
+});
+const sites = new Sites({ dataDir: serverDir });
+await sites.apply(settings.sites);
+
+const server = http.createServer(createHandler({ env, settings: () => settings, key, oidc, sites, state }));
+await new Promise((resolve, reject) => {
+  server.once('error', reject);
+  server.listen(env.port, env.host, resolve);
+});
+log(`listening on ${env.host}:${env.port} as ${env.origin}`);
+
+// Pull the state, re-apply changed settings (a bad edit keeps the last good
+// ones), then bring the sites up to date.
+let polling = false;
+async function poll() {
+  if (polling) return;
+  polling = true;
+  try {
+    const { settingsChanged } = await state.pull();
+    if (settingsChanged) {
+      try {
+        const next = loadSettings(state);
+        await sites.apply(next.sites);
+        settings = next;
+        log('pagepolish.toml reloaded');
+      } catch (error) {
+        log(`pagepolish.toml not applied, keeping the previous settings: ${error.message}`);
+      }
+    }
+    await sites.syncAll();
+  } catch (error) {
+    log(`poll failed: ${error.message}`);
+  } finally {
+    polling = false;
+  }
+}
+const timer = setInterval(poll, env.pollSeconds * 1000);
+state.start();
+
+let stopping = false;
+async function stop() {
+  if (stopping) return;
+  stopping = true;
+  clearInterval(timer);
+  server.close();
+  server.closeAllConnections();
+  await state.close();
+  process.exit(0);
+}
+process.on('SIGTERM', stop);
+process.on('SIGINT', stop);
