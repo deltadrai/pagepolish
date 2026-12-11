@@ -76,6 +76,13 @@ export class Sites {
     await Promise.all(this.list().map((site) => this.#refresh(site)));
   }
 
+  // Brings one site up to date now; throws when its remote could not be read.
+  async sync(name) {
+    const site = this.get(name);
+    if (!(await this.#refresh(site))) throw new Error(site.error);
+  }
+
+  // False when the clone or fetch failed.
   async #refresh(site) {
     let problem = null;
     try {
@@ -85,10 +92,11 @@ export class Sites {
       // A clone that was served before stays served (siteDir is kept); only
       // `error` records that it is not current.
       this.#fail(site, error.message);
-      return;
+      return false;
     }
     this.#relocate(site);
     if (problem && !site.error) this.#fail(site, problem);
+    return true;
   }
 
   #relocate(site) {

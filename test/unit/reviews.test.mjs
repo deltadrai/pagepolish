@@ -92,6 +92,23 @@ const remoteFile = (bare, ref, rel = SHEET) => sh('git', ['show', `${ref}:site/$
 const worktree = (site, id) => path.join(site.worktreesDir, id);
 const say = (text) => ({ say: text });
 
+// A commit on the remote's master made elsewhere; returns its hash.
+function pushToRemote(bare, files, symlinks = {}) {
+  const dir = path.join(tmpDir('push-'), 'c');
+  sh('git', ['clone', '-q', bare, dir]);
+  for (const [rel, content] of Object.entries(files)) fs.writeFileSync(path.join(dir, rel), content);
+  for (const [rel, target] of Object.entries(symlinks)) fs.symlinkSync(target, path.join(dir, rel));
+  sh('git', ['add', '-A'], dir);
+  sh('git', ['commit', '-qm', 'elsewhere'], dir);
+  sh('git', ['push', '-q', 'origin', 'HEAD:master'], dir);
+  return sh('git', ['rev-parse', 'HEAD'], dir).trim();
+}
+
+function loseWorktree(site, id) {
+  fs.rmSync(worktree(site, id), { recursive: true, force: true });
+  sh('git', ['worktree', 'prune'], site.repoDir);
+}
+
 async function roundDone(reviews, id) {
   await reviews.idle();
   return reviews.view(reviews.get(id));
@@ -307,6 +324,77 @@ test('recover after a crash mid-round marks it failed and reopens its threads', 
   assert.equal(v2.status, 'open');
   assert.equal(v2.phase, 'new');
   assert.match(v2.notice, /restarted while publishing/);
+});
+
+test('sendSite starts from what the remote has now, not from the last poll', async (t) => {
+  const { app, reviews } = await setup(t, { steps: [say('ok')] });
+  const head = pushToRemote(app.bare, { 'site/index.html': '<h1>newer</h1>\n' });
+  const { id } = await reviews.sendSite(anna, 'sample');
+  assert.equal(reviews.get(id).base, head);
+  await reviews.idle();
+});
+
+test('sendSite with the git host unreachable is a 409 and sends nothing', async (t) => {
+  const { app, reviews } = await setup(t, { steps: [say('ok')] });
+  await app.gitServer.close();
+  await assert.rejects(reviews.sendSite(anna, 'sample'), (e) => e.status === 409 && /not reachable/.test(e.message));
+  assert.equal(app.comments.openThreads('live~sample').length, 2);
+  assert.deepEqual(app.state.list('reviews'), []);
+});
+
+test('a change through a symlink committed to the site is rejected, nothing written', async (t) => {
+  const { app, reviews, site } = await setup(t, { steps: [{ local: ['link/x.html', 'through the link'] }, { local: [SHEET, EDITED] }, say('## t1\nx\n## t2\ny')] });
+  pushToRemote(app.bare, {}, { 'site/link': '../model' });
+  const { id } = await reviews.sendSite(anna, 'sample');
+  const view = await roundDone(reviews, id);
+  assert.equal(view.rounds[0].status, 'rejected');
+  assert.match(view.rounds[0].error, /link\/x\.html/);
+  assert.equal(fs.existsSync(path.join(worktree(site, id), 'model', 'x.html')), false);
+  assert.equal(fs.readFileSync(path.join(worktree(site, id), 'site', SHEET), 'utf8'), ORIGINAL);
+  for (const c of Object.values(commentsOf(app, 'live~sample'))) assert.equal(c.pagepolish.sentIn, null);
+});
+
+test('a lost worktree is rebuilt from the review branch, lazily and by recover', async (t) => {
+  const { app, reviews, site, fake, logs } = await setup(t, { steps: [{ local: [SHEET, EDITED] }, say('## t1\nx\n## t2\ny')] });
+  const { id } = await reviews.sendSite(anna, 'sample');
+  assert.equal((await roundDone(reviews, id)).rounds[0].status, 'ready');
+
+  loseWorktree(site, id);
+  assert.match(await reviews.diff(anna, id), /\+.*Zweitens/, 'diff rebuilds it');
+  loseWorktree(site, id);
+  const preview = await reviews.previewDir(reviews.get(id));
+  assert.equal(fs.readFileSync(path.join(preview, SHEET), 'utf8'), EDITED, 'the preview rebuilds it');
+
+  // After a lost volume: a new process, its worktrees gone.
+  loseWorktree(site, id);
+  const restarted = new Reviews({ sites: app.sites, state: app.state, comments: app.comments, agent: runner(fake.settings), reviewer: allow, log: (m) => logs.push(m) });
+  await restarted.recover();
+  assert.equal(fs.readFileSync(path.join(worktree(site, id), 'site', SHEET), 'utf8'), EDITED);
+  loseWorktree(site, id);
+  restarted.publish(anna, id);
+  const done = await roundDone(restarted, id);
+  assert.equal(done.status, 'accepted', done.error);
+  assert.equal(remoteFile(app.bare, 'master'), EDITED);
+});
+
+test('a lost worktree of a review without commits starts again from the default branch', async (t) => {
+  const { app, reviews, site, fake } = await setup(t, { steps: [{ local: ['.htaccess', 'x'] }] });
+  const { id } = await reviews.sendSite(anna, 'sample');
+  assert.equal((await roundDone(reviews, id)).rounds[0].status, 'rejected');
+  const head = pushToRemote(app.bare, { 'site/index.html': '<h1>newer</h1>\n' });
+  loseWorktree(site, id);
+  await reviews.recover();
+  assert.equal(reviews.get(id).base, head);
+  assert.equal(fs.readFileSync(path.join(worktree(site, id), 'site', 'index.html'), 'utf8'), '<h1>newer</h1>\n');
+
+  // A new round works on the rebuilt worktree.
+  thread(app, id, 'p1', 'Bitte ändern.');
+  fake.setScript([{ local: [SHEET, EDITED] }, say('## p1\nok')]);
+  loseWorktree(site, id);
+  reviews.sendReview(anna, id);
+  const view = await roundDone(reviews, id);
+  assert.equal(view.rounds[1].status, 'ready', view.rounds[1].error);
+  assert.equal(remoteFile(app.bare, `review/${id}`), EDITED);
 });
 
 // ---- over HTTP ----

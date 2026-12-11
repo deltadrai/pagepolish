@@ -302,7 +302,7 @@ export function createHandler(ctx) {
     if (!review) return text(res, 404, 'Not found');
     if (rest.length === 0) return redirect(res, 301, `${pathname}/${url.search}`);
     if (review.status !== 'open') return redirect(res, 302, `/${[review.site, ...rest].map(encodeURIComponent).join('/')}`);
-    const root = ctx.reviews.previewDir(review);
+    const root = await ctx.reviews.previewDir(review);
     if (!root) return text(res, 503, 'This site is temporarily unavailable.');
     const isDir = rest[rest.length - 1] === '';
     const rel = (isDir ? [...rest.slice(0, -1), 'index.html'] : rest).join('/');

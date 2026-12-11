@@ -4,7 +4,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
-import { diffWorkdir, isRisky, prepareWorkdir } from '../../src/workdir.mjs';
+import { applyChanges, diffWorkdir, isRisky, prepareWorkdir, readRegular } from '../../src/workdir.mjs';
 import { readTree, tmpDir } from '../helpers.mjs';
 
 const sha1 = (text) => crypto.createHash('sha1').update(text).digest('hex');
@@ -110,6 +110,40 @@ test('diffWorkdir: a file replaced by a link is special and deleted', async () =
   assert.deepEqual(diff.special, ['index.html']);
   assert.deepEqual(diff.deleted, ['index.html']);
   assert.deepEqual(diff.modified, []);
+});
+
+test('applyChanges writes, creates and deletes files', async () => {
+  const dir = tmpDir('target-');
+  fs.writeFileSync(path.join(dir, 'a.html'), 'old');
+  fs.writeFileSync(path.join(dir, 'gone.html'), 'bye');
+  const refused = await applyChanges(dir, [
+    { path: 'a.html', data: Buffer.from('new') },
+    { path: 'sub dir/b ü.html', data: Buffer.from('added') },
+    { path: 'gone.html', data: null },
+  ]);
+  assert.equal(refused, null);
+  assert.deepEqual(tree(dir), { 'a.html': 'new', 'sub dir/b ü.html': 'added' });
+  assert.equal((await readRegular(path.join(dir, 'a.html'))).toString(), 'new');
+});
+
+test('applyChanges refuses a path through a symlink of the target and writes nothing', async () => {
+  const dir = tmpDir('target-');
+  const outside = tmpDir('outside-');
+  fs.writeFileSync(path.join(dir, 'a.html'), 'old');
+  fs.writeFileSync(path.join(outside, 'secret.html'), 'secret');
+  fs.symlinkSync(outside, path.join(dir, 'link'));
+  fs.symlinkSync(path.join(outside, 'secret.html'), path.join(dir, 'file-link.html'));
+  for (const bad of [
+    { path: 'link/x.html', data: Buffer.from('x') },
+    { path: 'file-link.html', data: Buffer.from('x') },
+    { path: 'link/secret.html', data: null },
+  ]) {
+    assert.equal(await applyChanges(dir, [{ path: 'a.html', data: Buffer.from('new') }, bad]), bad.path);
+    assert.equal(fs.readFileSync(path.join(dir, 'a.html'), 'utf8'), 'old');
+    assert.deepEqual(fs.readdirSync(outside), ['secret.html']);
+    assert.equal(fs.readFileSync(path.join(outside, 'secret.html'), 'utf8'), 'secret');
+  }
+  await assert.rejects(readRegular(path.join(dir, 'file-link.html')));
 });
 
 test('isRisky: the floor catches added code and embeds', () => {

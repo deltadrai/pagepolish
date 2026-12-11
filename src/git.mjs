@@ -110,12 +110,14 @@ export async function ensureClone(site) {
   await git(['worktree', 'prune'], site.repoDir);
 }
 
-// The live clone follows origin/<default branch>.
+// The live clone follows origin/<default branch>. It is the server's own and
+// never holds work of its own, so it is reset to origin: a clone left ahead
+// (a crash during a publish) or a force-pushed remote is followed as well.
 export function syncLive(site) {
   return withLock(site, async () => {
     const before = (await git(['rev-parse', 'HEAD'], site.repoDir)).trim();
     await git(['fetch', '--prune', 'origin', site.branch], site.repoDir);
-    await git(['merge', '--ff-only', `origin/${site.branch}`], site.repoDir);
+    await git(['reset', '-q', '--hard', `origin/${site.branch}`], site.repoDir);
     const after = (await git(['rev-parse', 'HEAD'], site.repoDir)).trim();
     return { changed: before !== after, head: after };
   });
@@ -128,6 +130,28 @@ export function createWorktree(site, id) {
     await git(['worktree', 'add', '-b', branch, dir, 'HEAD'], site.repoDir);
     const base = (await git(['rev-parse', 'HEAD'], dir)).trim();
     return { dir, branch, base };
+  });
+}
+
+// Rebuilds the worktree of `review` ({ branch, worktree }) when it is missing
+// (a lost volume): from origin/review/<id>, or, when that branch is gone and
+// `fresh` says the review has no commits, from origin/<default branch>; then
+// `base` is that new start. Returns { base } (null when nothing changed or the
+// review branch was used).
+export function restoreWorktree(site, review, { fresh }) {
+  return withLock(site, async () => {
+    if (fs.existsSync(review.worktree)) return { base: null };
+    await git(['worktree', 'prune'], site.repoDir);
+    const listed = await git(['ls-remote', '--heads', 'origin', review.branch], site.repoDir);
+    if (listed.trim()) {
+      await git(['fetch', 'origin', `+refs/heads/${review.branch}:refs/remotes/origin/${review.branch}`], site.repoDir);
+      await git(['worktree', 'add', '-B', review.branch, review.worktree, `origin/${review.branch}`], site.repoDir);
+      return { base: null };
+    }
+    if (!fresh) throw new Error(`the branch ${review.branch} is gone from the remote; the review's changes cannot be rebuilt`);
+    await git(['fetch', 'origin', site.branch], site.repoDir);
+    await git(['worktree', 'add', '-B', review.branch, review.worktree, `origin/${site.branch}`], site.repoDir);
+    return { base: (await git(['rev-parse', 'HEAD'], review.worktree)).trim() };
   });
 }
 
@@ -187,16 +211,27 @@ export function workingDiff(dir) {
   return git(['diff', '--no-color', 'HEAD'], dir);
 }
 
+// Whether a rebase stopped half-way in `dir` (a conflict), as opposed to
+// one that never started.
+async function rebaseStopped(dir) {
+  for (const name of ['rebase-merge', 'rebase-apply']) {
+    const at = await git(['rev-parse', '--git-path', name], dir).catch(() => null);
+    if (at && fs.existsSync(path.resolve(dir, at.trim()))) return true;
+  }
+  return false;
+}
+
 // Rebase the review onto the latest default branch and push. With
-// site.publish = 'push' the default branch is pushed and the live clone is
-// fast-forwarded too, so the mirror that follows publishes exactly what was
-// pushed; with 'branch' only review/<id> is pushed.
+// site.publish = 'push' the default branch is pushed first, and only then is
+// the live clone moved to it, so the live clone never shows what the remote
+// does not have; with 'branch' only review/<id> is pushed.
 export function publishReview(site, review) {
   return withLock(site, async () => {
     await git(['fetch', '--prune', 'origin', site.branch], site.repoDir);
     try {
       await git(['rebase', `origin/${site.branch}`], review.worktree);
-    } catch {
+    } catch (error) {
+      if (!(await rebaseStopped(review.worktree))) throw error;
       await git(['rebase', '--abort'], review.worktree).catch(() => {});
       const conflict = new Error(`The revision no longer fits on ${site.branch}: the same places were changed differently in the meantime. Please discard it and send the feedback again.`);
       conflict.code = 'CONFLICT';
@@ -206,15 +241,10 @@ export function publishReview(site, review) {
       await git(['push', '--force-with-lease', 'origin', `${review.branch}:${review.branch}`], site.repoDir);
       return { pushed: review.branch, mirror: false };
     }
-    const before = (await git(['rev-parse', 'HEAD'], site.repoDir)).trim();
-    await git(['merge', '--ff-only', `origin/${site.branch}`], site.repoDir);
-    await git(['merge', '--ff-only', review.branch], site.repoDir);
-    try {
-      await git(['push', 'origin', `HEAD:${site.branch}`], site.repoDir);
-    } catch (error) {
-      await git(['reset', '--hard', before], site.repoDir);
-      throw error;
-    }
-    return { pushed: site.branch, mirror: true, head: (await git(['rev-parse', 'HEAD'], site.repoDir)).trim() };
+    const head = (await git(['rev-parse', 'HEAD'], review.worktree)).trim();
+    await git(['push', 'origin', `${head}:refs/heads/${site.branch}`], site.repoDir);
+    await git(['update-ref', `refs/remotes/origin/${site.branch}`, head], site.repoDir);
+    await git(['reset', '-q', '--hard', head], site.repoDir);
+    return { pushed: site.branch, mirror: true, head };
   });
 }

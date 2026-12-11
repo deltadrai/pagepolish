@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { addedLines, commitAll, configureGit, createWorktree, ensureClone, findSiteDir, git, publishReview, redact } from '../../src/git.mjs';
+import { addedLines, commitAll, configureGit, createWorktree, ensureClone, findSiteDir, git, publishReview, redact, restoreWorktree, syncLive } from '../../src/git.mjs';
 import { bareRepo, gitHttpServer, sh, tmpDir } from '../helpers.mjs';
 
 const AUTHOR = { name: 'Pagepolish Bot', email: 'bot@example.com' };
@@ -127,6 +127,65 @@ test('publishReview reports a conflict in English', async () => {
   sh('git', ['commit', '-qam', 'elsewhere'], other);
   sh('git', ['push', '-q', 'origin', 'HEAD'], other);
   await assert.rejects(publishReview(site, review), (e) => e.code === 'CONFLICT' && /no longer fits on main/.test(e.message));
+});
+
+test('publishReview pushes before it moves the live clone', async () => {
+  const { remote, site, review } = await siteFixture('push');
+  // The hook sees what the live clone serves while the push is received.
+  const seen = path.join(tmpDir('hook-'), 'seen');
+  const hook = path.join(remote, 'hooks', 'pre-receive');
+  fs.writeFileSync(hook, `#!/bin/sh\ncat '${path.join(site.repoDir, 'pages/index.html')}' > '${seen}'\n`, { mode: 0o755 });
+  await publishReview(site, review);
+  assert.equal(fs.readFileSync(seen, 'utf8'), '<h1>v1</h1>\n');
+  assert.equal(fs.readFileSync(path.join(site.repoDir, 'pages/index.html'), 'utf8'), '<h1>v2</h1>\n');
+
+  // A refused push leaves the live clone as it was.
+  const second = await siteFixture('push');
+  fs.writeFileSync(path.join(second.remote, 'hooks', 'pre-receive'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+  await assert.rejects(publishReview(second.site, second.review), (e) => e.code !== 'CONFLICT');
+  assert.equal(fs.readFileSync(path.join(second.site.repoDir, 'pages/index.html'), 'utf8'), '<h1>v1</h1>\n');
+});
+
+test('publishReview: a missing worktree is a failure, not a conflict', async () => {
+  const { site, review } = await siteFixture('push');
+  fs.rmSync(review.worktree, { recursive: true, force: true });
+  await assert.rejects(publishReview(site, review), (e) => e.code !== 'CONFLICT');
+});
+
+test('syncLive resets a live clone that is ahead of origin and follows a force-pushed remote', async () => {
+  const { remote, site } = await siteFixture('push');
+  // Left ahead, e.g. by a crash: the next sync shows what origin has.
+  fs.writeFileSync(path.join(site.repoDir, 'pages/index.html'), '<h1>local</h1>\n');
+  await commitAll(site.repoDir, 'local only', 'Nobody');
+  await syncLive(site);
+  assert.equal(fs.readFileSync(path.join(site.repoDir, 'pages/index.html'), 'utf8'), '<h1>v1</h1>\n');
+
+  const other = path.join(tmpDir('other-'), 'o');
+  sh('git', ['clone', '-q', remote, other]);
+  sh('git', ['checkout', '-q', '--orphan', 'fresh'], other);
+  fs.writeFileSync(path.join(other, 'pages/index.html'), '<h1>rewritten</h1>\n');
+  sh('git', ['commit', '-qam', 'rewritten history'], other);
+  sh('git', ['push', '-qf', 'origin', 'fresh:main'], other);
+  const { head } = await syncLive(site);
+  assert.equal(head, sh('git', ['--git-dir', remote, 'rev-parse', 'main']).trim());
+  assert.equal(fs.readFileSync(path.join(site.repoDir, 'pages/index.html'), 'utf8'), '<h1>rewritten</h1>\n');
+});
+
+test('restoreWorktree rebuilds a lost worktree from origin/review/<id>, else from the default branch', async () => {
+  const { remote, site, review } = await siteFixture('push');
+  await git(['push', 'origin', `${review.branch}:${review.branch}`], site.repoDir);
+  fs.rmSync(review.worktree, { recursive: true, force: true });
+  assert.deepEqual(await restoreWorktree(site, review, { fresh: false }), { base: null });
+  assert.equal(fs.readFileSync(path.join(review.worktree, 'pages/index.html'), 'utf8'), '<h1>v2</h1>\n');
+  assert.deepEqual(await restoreWorktree(site, review, { fresh: false }), { base: null }, 'present: nothing to do');
+
+  // Without a remote branch: a review with commits cannot be rebuilt, one without starts again.
+  sh('git', ['--git-dir', remote, 'branch', '-D', review.branch]);
+  fs.rmSync(review.worktree, { recursive: true, force: true });
+  await assert.rejects(restoreWorktree(site, review, { fresh: false }), /review\/r1/);
+  const { base } = await restoreWorktree(site, review, { fresh: true });
+  assert.equal(base, sh('git', ['--git-dir', remote, 'rev-parse', 'main']).trim());
+  assert.equal(fs.readFileSync(path.join(review.worktree, 'pages/index.html'), 'utf8'), '<h1>v1</h1>\n');
 });
 
 test('a rejected credential (401) leaves the credentials file untouched; fixing the file fixes the next call', async () => {

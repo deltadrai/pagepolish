@@ -15,7 +15,7 @@ const sha1 = (data) => crypto.createHash('sha1').update(data).digest('hex');
 const hidden = (rel) => rel.split('/').some((segment) => segment.startsWith('.'));
 
 // The bytes of a regular file, never through a symlink at the last component.
-async function readRegular(abs) {
+export async function readRegular(abs) {
   const handle = await fs.open(abs, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     if (!(await handle.stat()).isFile()) throw new Error(`not a regular file: ${abs}`);
@@ -127,6 +127,37 @@ export async function diffWorkdir(dir, snapshot) {
   for (const rel of snapshot.keys()) if (!seen.has(rel)) result.deleted.push(rel);
   for (const list of Object.values(result)) list.sort();
   return result;
+}
+
+// Writes changes ({ path, data }: data a Buffer, or null to delete) into
+// `dir`, the write-side twin of diffWorkdir. Nothing is written if a path
+// would pass through anything but a plain directory, or replace anything but
+// a regular file (a symlink committed to the repository the copy skipped);
+// that path is returned instead. Null when all was written.
+export async function applyChanges(dir, changes) {
+  for (const { path: rel } of changes) {
+    const segments = rel.split('/');
+    for (let i = 1; i <= segments.length; i++) {
+      let stat;
+      try {
+        stat = await fs.lstat(path.join(dir, ...segments.slice(0, i)));
+      } catch (err) {
+        if (err.code === 'ENOENT') break;
+        throw err;
+      }
+      if (i < segments.length ? !stat.isDirectory() : !stat.isFile()) return rel;
+    }
+  }
+  for (const { path: rel, data } of changes) {
+    const target = path.join(dir, rel);
+    if (data === null) {
+      await fs.unlink(target);
+    } else {
+      await fs.mkdir(path.dirname(target), { recursive: true });
+      await fs.writeFile(target, data);
+    }
+  }
+  return null;
 }
 
 // ---- Risky edits: the floor ----

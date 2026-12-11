@@ -9,11 +9,10 @@
 // round 1's threads are in scope live~<site>, later rounds' in scope <id>.
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { buildPrompt, parseReplies } from './agent/prompt.mjs';
 import * as G from './git.mjs';
-import { diffWorkdir, isRisky } from './workdir.mjs';
+import { applyChanges, diffWorkdir, isRisky, readRegular } from './workdir.mjs';
 
 export class ReviewError extends Error {
   constructor(status, message) {
@@ -27,17 +26,6 @@ const RULES_FILES = ['PAGEPOLISH.md', 'PAGES.md'];
 const SUMMARY_MAX = 8000;
 const now = () => new Date().toISOString();
 const clip = (s, n) => (s.length > n ? `${s.slice(0, n)}…` : s);
-
-// The bytes of a regular file, never through a symlink at the last component.
-async function readRegular(abs) {
-  const handle = await fsp.open(abs, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
-  try {
-    if (!(await handle.stat()).isFile()) throw new Error(`not a regular file: ${abs}`);
-    return await handle.readFile();
-  } finally {
-    await handle.close();
-  }
-}
 
 // What the reviewer and the risk check read: text, or a note for binary files.
 const asText = (buf) => (buf.includes(0) ? `[binary file, ${buf.length} bytes]` : buf.toString('utf8'));
@@ -116,13 +104,34 @@ export class Reviews {
   }
 
   // The folder the preview of an open review serves, or null.
-  previewDir(review) {
+  async previewDir(review) {
     const site = this.sites.get(review.site);
-    return site?.dir ? path.join(this.#worktree(site, review), site.dir) : null;
+    if (!site?.dir) return null;
+    try {
+      return path.join(await this.#ensureWorktree(site, review), site.dir);
+    } catch (error) {
+      this.log(`the worktree of ${review.id} cannot be rebuilt: ${error.message}`);
+      return null;
+    }
   }
 
   #worktree(site, review) {
     return path.join(site.worktreesDir, review.id);
+  }
+
+  // The review's worktree, rebuilt from the remote if it is missing (a lost
+  // volume). A review without commits may start again from the default
+  // branch, which then is its base.
+  async #ensureWorktree(site, review) {
+    const dir = this.#worktree(site, review);
+    if (fs.existsSync(dir)) return dir;
+    const fresh = !review.rounds.some((r) => r.commit);
+    const { base } = await G.restoreWorktree(site, this.#gitReview(site, review), { fresh });
+    if (base) {
+      review.base = base;
+      this.#save(review);
+    }
+    return dir;
   }
 
   // The review as git.mjs's helpers take it.
@@ -173,6 +182,12 @@ export class Reviews {
     return this.#siteLock(siteName, async () => {
       const threads = this.comments.openThreads(`live~${siteName}`);
       if (!threads.length) throw new ReviewError(409, 'There are no open threads to send');
+      // A review starts from what the remote has now, not from the last poll.
+      try {
+        await this.sites.sync(siteName);
+      } catch {
+        throw new ReviewError(409, "The site's git host is not reachable; try again later");
+      }
       if (!site.dir) throw new ReviewError(409, 'The site is not available right now');
       let id;
       do id = crypto.randomBytes(5).toString('hex'); while (this.#all().has(id));
@@ -256,7 +271,7 @@ export class Reviews {
       if (!this.agent.ready) return await abandon('failed', this.agent.reason ?? 'the agent is not available');
       const site = this.sites.get(review.site);
       if (!site?.dir) throw new Error(`the site ${review.site} is not available`);
-      dir = this.#worktree(site, review);
+      dir = await this.#ensureWorktree(site, review);
       const folder = path.join(dir, site.dir);
       await G.discardChanges(dir);
 
@@ -292,7 +307,10 @@ export class Reviews {
         const before = new Map();
         for (const rel of [...diff.modified, ...diff.deleted]) before.set(rel, await readRegular(path.join(folder, rel)));
         round.warnings.push(...await this.#warnings(files, before, after));
-        const unsafe = await this.#apply(folder, after, diff.deleted);
+        const unsafe = await applyChanges(folder, [
+          ...[...after].map(([rel, data]) => ({ path: rel, data })),
+          ...diff.deleted.map((rel) => ({ path: rel, data: null })),
+        ]);
         if (unsafe) return await abandon('rejected', `The change cannot be applied safely (${unsafe}); the round was undone.`);
         round.commit = await G.commitAll(dir, this.#message(review, round), authorName(review.requester.name));
         try {
@@ -346,33 +364,6 @@ export class Reviews {
     return warnings;
   }
 
-  // Writes the agent's files into the worktree's site folder and deletes the
-  // deleted ones. Nothing is written if a path would pass through something
-  // that is not a plain directory (a symlink of the repository); that path is
-  // returned instead.
-  async #apply(folder, after, deleted) {
-    for (const rel of [...after.keys(), ...deleted]) {
-      const segments = rel.split('/');
-      for (let i = 1; i <= segments.length; i++) {
-        let stat;
-        try {
-          stat = await fsp.lstat(path.join(folder, ...segments.slice(0, i)));
-        } catch (error) {
-          if (error.code === 'ENOENT') break;
-          throw error;
-        }
-        if (i < segments.length ? !stat.isDirectory() : !stat.isFile()) return rel;
-      }
-    }
-    for (const [rel, data] of after) {
-      const target = path.join(folder, rel);
-      await fsp.mkdir(path.dirname(target), { recursive: true });
-      await fsp.writeFile(target, data);
-    }
-    for (const rel of deleted) await fsp.unlink(path.join(folder, rel));
-    return null;
-  }
-
   #message(review, round) {
     return [
       `review(${review.id}): round ${round.n}`,
@@ -413,11 +404,13 @@ export class Reviews {
     const site = this.sites.get(review.site);
     try {
       if (!site) throw new Error(`the site ${review.site} is not configured any more`);
+      await this.#ensureWorktree(site, review);
       const result = await G.publishReview(site, this.#gitReview(site, review));
       review.status = 'accepted';
       review.acceptedBy = { id: user.id, name: user.name };
       if (result.mirror) {
-        await this.sites.syncAll();
+        // publishReview moved the live clone already; this also re-locates the site folder.
+        await this.sites.sync(review.site).catch(() => {});
         if (review.staged) {
           await G.deleteReviewBranch(site, review).catch((e) => this.log(`deleting ${review.branch} after publishing failed: ${e.message}`));
         }
@@ -478,18 +471,34 @@ export class Reviews {
     if (review.status !== 'open') throw new ReviewError(409, `This review is ${review.status}`);
     const site = this.sites.get(review.site);
     if (!site?.dir) throw new ReviewError(409, 'The site is not available right now');
-    return G.diffSince(this.#worktree(site, review), review.base, site.dir);
+    let dir;
+    try {
+      dir = await this.#ensureWorktree(site, review);
+    } catch (error) {
+      this.log(`the worktree of ${review.id} cannot be rebuilt: ${error.message}`);
+      throw new ReviewError(409, "The review's working copy is missing and cannot be rebuilt");
+    }
+    return G.diffSince(dir, review.base, site.dir);
   }
 
   // ---- after a restart ----
 
-  // A round left running failed (its threads open again, the worktree
-  // reset); a publish left half done is undone and can be retried.
+  // A missing worktree is rebuilt (a lost volume); a round left running
+  // failed (its threads open again, the worktree reset); a publish left half
+  // done is undone and can be retried.
   async recover() {
     for (const review of this.#all().values()) {
-      if (review.status !== 'open' || !(review.running || review.publishing)) continue;
+      if (review.status !== 'open') continue;
       const site = this.sites.get(review.site);
       const dir = site && this.#worktree(site, review);
+      if (dir && !fs.existsSync(dir)) {
+        await this.#ensureWorktree(site, review).catch((error) => {
+          this.log(`the worktree of ${review.id} cannot be rebuilt: ${error.message}`);
+          review.notice = "The review's working copy was lost and could not be rebuilt; discard it and send the threads again.";
+          this.#save(review);
+        });
+      }
+      if (!(review.running || review.publishing)) continue;
       const exists = Boolean(dir && fs.existsSync(dir));
       if (review.running) {
         for (const round of review.rounds.filter((r) => r.status === 'running')) {
