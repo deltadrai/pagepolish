@@ -3,9 +3,12 @@
 // lock, so a sync, a worktree add and a publish never interleave.
 //
 // Every git process runs with a controlled environment: no prompts, no system
-// or user git config (so nothing of the host's credentials leaks in), the
-// configured author as identity, and, once configureGit() ran, a credential
-// helper that reads only the credentials file written from the environment.
+// or user git config (so nothing of the host's credentials leaks in), no
+// user-level ignore or attributes file, a HOME and TMPDIR of the server's own
+// (the agent can write /tmp, and git still reads $HOME/.config/git/* and
+// libcurl $HOME/.netrc), the configured author as identity, and, once
+// configureGit() ran, a credential helper that reads only the credentials
+// file written from the environment.
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -14,7 +17,21 @@ import path from 'node:path';
 const state = {
   author: { name: 'pagepolish', email: 'pagepolish@localhost' },
   credentialsFile: null,
+  home: null,
+  tmp: null,
 };
+
+function privateDir(dir) {
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  fs.chmodSync(dir, 0o700);
+  return dir;
+}
+
+// Before configureGit() names them (tests): a fresh private directory.
+function gitHome() {
+  state.home ??= fs.mkdtempSync(path.join(os.tmpdir(), 'pagepolish-git-home-'));
+  return state.home;
+}
 
 // Variables that would redirect git to another repository (e.g. when the
 // tests run inside a git hook).
@@ -24,12 +41,16 @@ const shellQuote = (s) => `'${s.replaceAll("'", `'\\''`)}'`;
 
 // Writes <dataDir>/server/git-credentials (one https://user:token@host URL per
 // line, the format of git's "store" helper) and makes every later git() call
-// use it. `credentials` is the space-separated list from the environment.
+// use it, with <dataDir>/server/git-home as HOME and <dataDir>/server/tmp as
+// TMPDIR (both 0700). `credentials` is the space-separated list from the
+// environment.
 export function configureGit({ dataDir, credentials = '', author } = {}) {
   if (author) state.author = { name: author.name, email: author.email };
   if (dataDir === undefined) return;
   const dir = path.join(path.resolve(dataDir), 'server');
   fs.mkdirSync(dir, { recursive: true });
+  state.home = privateDir(path.join(dir, 'git-home'));
+  state.tmp = privateDir(path.join(dir, 'tmp'));
   const file = path.join(dir, 'git-credentials');
   const urls = credentials.split(/\s+/).filter(Boolean);
   fs.writeFileSync(file, urls.map((u) => `${u}\n`).join(''), { mode: 0o600 });
@@ -44,24 +65,28 @@ function gitEnv() {
     LC_ALL: 'C',
     GIT_CONFIG_NOSYSTEM: '1',
     GIT_CONFIG_GLOBAL: '/dev/null',
-    HOME: os.tmpdir(),
+    HOME: gitHome(),
     GIT_AUTHOR_NAME: state.author.name,
     GIT_AUTHOR_EMAIL: state.author.email,
     GIT_COMMITTER_NAME: state.author.name,
     GIT_COMMITTER_EMAIL: state.author.email,
   };
+  if (state.tmp) env.TMPDIR = state.tmp;
   for (const name of REPO_VARS) delete env[name];
   delete env.XDG_CONFIG_HOME;
+  const config = [['core.excludesFile', '/dev/null'], ['core.attributesFile', '/dev/null']];
   if (state.credentialsFile) {
     // The empty first value resets any helper list inherited from elsewhere.
-    env.GIT_CONFIG_COUNT = '2';
-    env.GIT_CONFIG_KEY_0 = 'credential.helper';
-    env.GIT_CONFIG_VALUE_0 = '';
-    env.GIT_CONFIG_KEY_1 = 'credential.helper';
     // Get only: on a 401 git sends "reject" and the stock store helper would
     // erase the line, leaving every later call without credentials.
-    env.GIT_CONFIG_VALUE_1 = `!f() { test "$1" = get && git credential-store --file=${shellQuote(state.credentialsFile)} get; }; f`;
+    config.push(['credential.helper', ''], ['credential.helper',
+      `!f() { test "$1" = get && git credential-store --file=${shellQuote(state.credentialsFile)} get; }; f`]);
   }
+  env.GIT_CONFIG_COUNT = String(config.length);
+  config.forEach(([key, value], i) => {
+    env[`GIT_CONFIG_KEY_${i}`] = key;
+    env[`GIT_CONFIG_VALUE_${i}`] = value;
+  });
   return env;
 }
 

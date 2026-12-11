@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
 import { addedLines, commitAll, configureGit, createWorktree, ensureClone, findSiteDir, git, publishReview, redact, restoreWorktree, syncLive } from '../../src/git.mjs';
 import { bareRepo, gitHttpServer, sh, tmpDir } from '../helpers.mjs';
@@ -29,6 +30,56 @@ test('git ignores the host git config and never prompts', async () => {
     await assert.rejects(git(['config', '--get', 'leak.key'], dir));
     assert.equal((await git(['var', 'GIT_AUTHOR_IDENT'], dir)).startsWith(`${AUTHOR.name} <${AUTHOR.email}>`), true);
     assert.equal((await git(['config', '--get-all', 'credential.helper'], dir).catch(() => '')).includes('leak'), false);
+  } finally {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k]; else process.env[k] = v;
+    }
+  }
+});
+
+// The agent can write /tmp: git's HOME and temp files are the server's own,
+// and the user-level ignore and attributes files are never read.
+test('git reads no ignore, attributes or .netrc from a planted HOME or TMPDIR', async () => {
+  const planted = tmpDir('planted-');
+  fs.mkdirSync(path.join(planted, '.config', 'git'), { recursive: true });
+  fs.writeFileSync(path.join(planted, '.config', 'git', 'ignore'), '*\n');
+  fs.writeFileSync(path.join(planted, '.config', 'git', 'attributes'), '* planted\n');
+  fs.writeFileSync(path.join(planted, '.netrc'), 'machine 127.0.0.1 login agent password planted\n');
+  const saved = { HOME: process.env.HOME, TMPDIR: process.env.TMPDIR };
+  process.env.HOME = planted;
+  process.env.TMPDIR = planted;
+  try {
+    const dataDir = tmpDir('data-');
+    configureGit({ dataDir, credentials: '', author: AUTHOR });
+    const home = path.join(dataDir, 'server', 'git-home');
+    assert.equal(fs.statSync(home).mode & 0o7777, 0o700);
+    assert.equal(fs.statSync(path.join(dataDir, 'server', 'tmp')).mode & 0o7777, 0o700);
+    const repo = tmpDir('repo-');
+    await git(['init', '-q'], repo);
+    fs.writeFileSync(path.join(repo, 'new.html'), 'x');
+    assert.match(await git(['status', '--porcelain'], repo), /\?\? new\.html/);
+    assert.equal((await git(['check-attr', '-a', 'new.html'], repo)).trim(), '');
+    assert.equal((await git(['config', '--get', 'core.excludesFile'], repo)).trim(), '/dev/null');
+    assert.equal((await git(['config', '--get', 'core.attributesFile'], repo)).trim(), '/dev/null');
+    // HOME and TMPDIR as git sees them (its hooks inherit the environment).
+    fs.writeFileSync(path.join(repo, '.git', 'hooks', 'pre-commit'), '#!/bin/sh\necho "$HOME|$TMPDIR" > seen\n', { mode: 0o755 });
+    await git(['add', 'new.html'], repo);
+    await git(['commit', '-qm', 'x'], repo);
+    assert.equal(fs.readFileSync(path.join(repo, 'seen'), 'utf8').trim(), `${home}|${path.join(dataDir, 'server', 'tmp')}`);
+    // A remote asking for a login gets none from the planted .netrc.
+    const seen = [];
+    const server = http.createServer((req, res) => {
+      seen.push(req.headers.authorization ?? null);
+      res.writeHead(401, { 'WWW-Authenticate': 'Basic realm="x"' }).end();
+    });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    try {
+      await assert.rejects(git(['ls-remote', `http://127.0.0.1:${server.address().port}/x.git`], repo));
+    } finally {
+      server.close();
+    }
+    assert.ok(seen.length >= 1);
+    assert.deepEqual(seen.filter(Boolean), []);
   } finally {
     for (const [k, v] of Object.entries(saved)) {
       if (v === undefined) delete process.env[k]; else process.env[k] = v;

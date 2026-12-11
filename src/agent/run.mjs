@@ -9,10 +9,12 @@
 // image it keeps CAP_KILL next to CAP_SETUID/CAP_SETGID). Those are ambient
 // capabilities, and a change from one non-root uid to another keeps them, so
 // an agent started as another uid goes through setpriv first: it drops them
-// and sets no_new_privs, which no setuid binary undoes. A process can leave
-// the group (setsid), so after a round under the agent's own uid every
-// process of that uid is killed, and the round fails unless they are gone:
-// nothing of the agent may still run while its workdir is compared and used.
+// and sets no_new_privs, which no setuid binary undoes. So does everything
+// else the server starts as that uid (canRunAs, the discard's chmod). A
+// process can leave the group (setsid), so after a round under the agent's
+// own uid every process of that uid is killed, and the round fails unless
+// they are gone: nothing of the agent may still run while its workdir is
+// compared and used.
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
@@ -25,11 +27,12 @@ import { decidePermission, rejectPermission } from './policy.mjs';
 
 // Passed through when set, besides HOME and the names in [agent].env.
 const PASSED_ENV = [
-  'PATH', 'LANG', 'LC_ALL', 'TMPDIR', 'SSL_CERT_FILE',
+  'PATH', 'LANG', 'LC_ALL', 'SSL_CERT_FILE',
   'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'no_proxy', 'all_proxy',
 ];
-// Prepended to the agent's command when it starts as another uid.
-const DROP_PRIVILEGES = ['setpriv', '--inh-caps=-all', '--ambient-caps=-all', '--no-new-privs', '--'];
+// Prepended to every command the server starts as another uid.
+const DROP_PRIVILEGES = ['/usr/bin/setpriv', '--inh-caps=-all', '--ambient-caps=-all', '--no-new-privs', '--'];
+const dropping = (argv) => [...DROP_PRIVILEGES, ...argv];
 const STDERR_MAX = 1024 * 1024;
 const TRANSCRIPT_MAX = 64 * 1024 * 1024;
 const TRANSCRIPT_LINE_MAX = 1024 * 1024;
@@ -101,6 +104,8 @@ function agentEnv(names, home, overrides) {
   const env = {};
   for (const name of [...PASSED_ENV, ...names]) if (process.env[name] !== undefined) env[name] = process.env[name];
   env.HOME = home;
+  // Its own: the server's TMPDIR (in the image <data>/server/tmp) is not for it.
+  env.TMPDIR = home;
   return { ...env, ...overrides };
 }
 
@@ -243,7 +248,7 @@ export async function runAgent({ agent, workdir, prompt, sessionId = null, runDi
     let child;
     try {
       const argv = ['/bin/sh', '-c', 'umask 0007 && exec "$0" "$@"', ...command];
-      const [file, ...args] = uid !== null ? [...DROP_PRIVILEGES, ...argv] : argv;
+      const [file, ...args] = uid !== null ? dropping(argv) : argv;
       child = spawn(file, args, {
         cwd: workdir,
         env: agentEnv(agent.env, home, envOverrides),
@@ -401,13 +406,14 @@ const output = (cmd, args) => new Promise((resolve) => {
   execFile(cmd, args, { timeout: 5000 }, (err, stdout) => resolve(err ? null : stdout.trim()));
 });
 
-// Whether a process can be started as `uid`/`gid` (the server needs
-// CAP_SETUID and CAP_SETGID for it).
+// Whether a process can be started as `uid`/`gid`, the way the agent is (the
+// server needs CAP_SETUID and CAP_SETGID for it, and /usr/bin/setpriv).
 export function canRunAs({ uid, gid }) {
   return new Promise((resolve) => {
     let child;
     try {
-      child = spawn('true', [], { uid, gid, cwd: '/', env: { PATH: process.env.PATH ?? '/usr/bin:/bin' }, stdio: 'ignore' });
+      const [file, ...args] = dropping(['true']);
+      child = spawn(file, args, { uid, gid, cwd: '/', env: { PATH: process.env.PATH ?? '/usr/bin:/bin' }, stdio: 'ignore' });
     } catch {
       return resolve(false);
     }
@@ -480,7 +486,9 @@ export function makeAgentRunner({
   // complaints about entries it does not own (the server's) do not matter:
   // the removal that follows tells.
   const unlock = (dir) => new Promise((resolve) => {
-    execFile('chmod', ['-R', 'u+rwX', '--', dir], {
+    const argv = ['chmod', '-R', 'u+rwX', '--', dir];
+    const [file, ...args] = ids ? dropping(argv) : argv;
+    execFile(file, args, {
       timeout: 30000, env: { PATH: process.env.PATH ?? '/usr/bin:/bin' }, cwd: '/', ...(ids && { uid: ids.uid, gid: ids.gid }),
     }, () => resolve());
   });

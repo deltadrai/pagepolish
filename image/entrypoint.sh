@@ -20,6 +20,11 @@ dir() {
 }
 
 dir "$data/server" pagepolish:pagepolish 0700
+# git's HOME and the server's temp files: its own, not /tmp, which the agent
+# can write (git reads $HOME/.config/git/* and libcurl $HOME/.netrc).
+dir "$data/server/git-home" pagepolish:pagepolish 0700
+dir "$data/server/tmp" pagepolish:pagepolish 0700
+export TMPDIR="$data/server/tmp"
 dir "$work" pagepolish:pagepolish-work 2750
 dir "$work/runs" pagepolish:pagepolish-work 2710
 dir "$home" pagepolish:pagepolish-work 2770

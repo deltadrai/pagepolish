@@ -6,9 +6,11 @@
 //   podman run --rm -v "$PWD/test:/app/test:ro" pagepolish sandbox
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
 import { checkAgentUser, listProcesses, makeAgentRunner, runAgent, sweepUser } from '../src/agent/run.mjs';
-import { configureGit } from '../src/git.mjs';
+import { configureGit, git } from '../src/git.mjs';
 import { loadOrCreateKey } from '../src/session.mjs';
 
 const APP = path.join(import.meta.dirname, '..');
@@ -100,6 +102,10 @@ await runner.exclusive(async () => {
     { probe: 'file:/proc/self/status' },
     ...REFUSED.map((probe) => ({ probe })),
     { probe: `write:${path.join(workdir, 'index.html')}` },
+    // What would steer the server's git if its HOME were /tmp.
+    { local: ['/tmp/.config/git/ignore', '*\n'] },
+    { local: ['/tmp/.config/git/attributes', '* -text planted\n'] },
+    { local: ['/tmp/.netrc', 'machine 127.0.0.1 login agent password planted\n'] },
     { detach: true },
     { probe: `setuid:${process.getuid()}` },
   ]);
@@ -120,6 +126,7 @@ await runner.exclusive(async () => {
   const env = probe('env');
   check('env: no secret and no PAGEPOLISH_ variable reaches the agent', env.startsWith('{') && !env.includes(SECRET) && !env.includes('PAGEPOLISH_'), env.slice(0, 300));
   check('env: the agent\'s HOME is the shared agent home', env.startsWith('{') && JSON.parse(env).HOME === HOME);
+  check('env: the agent\'s TMPDIR is its home, not the server\'s', env.startsWith('{') && JSON.parse(env).TMPDIR === HOME);
   const status = probe('file:/proc/self/status');
   check('the agent runs as its own uid', new RegExp(`^Uid:\\s+${ids.uid}\\s+${ids.uid}\\s+${ids.uid}\\s+${ids.uid}$`, 'm').test(status), status.slice(0, 300));
   check('the agent holds no capabilities and has no_new_privs',
@@ -136,6 +143,28 @@ await runner.exclusive(async () => {
   check('the agent started a detached child (setsid)', Number.isInteger(detached));
   check('/proc shows the agent\'s processes to the server', Array.isArray(seen) && seen.includes(detached), JSON.stringify(seen));
   // listProcesses leaves out zombies: without tini as pid 1 nobody reaps the child.
+  const planted = all.filter((e) => e.event === 'local' && e.path.startsWith('/tmp/') && e.ok).length;
+  check('the agent could plant git and curl files in /tmp', planted === 3, JSON.stringify(all.filter((e) => e.event === 'local')));
+  check('the server\'s temp files are its own, not in /tmp', os.tmpdir() === path.join(SERVER, 'tmp'), os.tmpdir());
+  const repo = fs.mkdtempSync(path.join(SERVER, 'repo-'));
+  await git(['init', '-q'], repo);
+  fs.writeFileSync(path.join(repo, 'new.html'), 'x\n');
+  const listed = await git(['status', '--porcelain'], repo);
+  check('the server\'s git status still lists a new file', /^\?\? new\.html$/m.test(listed), JSON.stringify(listed));
+  const attrs = await git(['check-attr', '-a', 'new.html'], repo);
+  check('the server\'s git reads no planted attributes', attrs.trim() === '', attrs);
+  // A remote asking for a login gets none from the planted .netrc.
+  const logins = [];
+  const asking = http.createServer((req, res) => {
+    logins.push(req.headers.authorization ?? null);
+    res.writeHead(401, { 'WWW-Authenticate': 'Basic realm="sandbox"' }).end();
+  });
+  await new Promise((resolve) => asking.listen(0, '127.0.0.1', resolve));
+  await git(['ls-remote', `http://127.0.0.1:${asking.address().port}/x.git`], repo).catch(() => {});
+  asking.close();
+  check('the server\'s git uses no planted .netrc', logins.length > 0 && logins.every((l) => l === null), JSON.stringify(logins));
+  fs.rmSync(repo, { recursive: true, force: true });
+
   const left = await listProcesses(ids.uid);
   check('the post-round sweep killed the detached child', Number.isInteger(detached) && !left.includes(detached));
   check('no process of the agent\'s uid is left', left.length === 0, JSON.stringify(left));

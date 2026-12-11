@@ -200,8 +200,10 @@ test('an identity provider that is down gives a short 503, and sign-in recovers 
   assert.equal(ok.status, 200);
 });
 
-test('a site that cannot be cloned is a 503 and logged once, credentials redacted', async (t) => {
-  const { browser: newBrowser, sites, logs } = await setup(t, { siteGit: 'http://user:s3cret@127.0.0.1:1/none.git' });
+// Site URLs hold no credentials (config.mjs refuses them); git error
+// messages are redacted all the same (git.test.mjs).
+test('a site that cannot be cloned is a 503 and logged once', async (t) => {
+  const { browser: newBrowser, sites, logs } = await setup(t, { siteGit: 'http://127.0.0.1:1/none.git' });
   const b = newBrowser();
   assert.equal((await b.follow('/sample/')).status, 503);
   assert.equal((await b.request(PAGE)).status, 503);
@@ -211,7 +213,6 @@ test('a site that cannot be cloned is a 503 and logged once, credentials redacte
   await sites.syncAll();
   const mine = logs.filter((l) => l.startsWith('sample:'));
   assert.equal(mine.length, 1);
-  assert.doesNotMatch(logs.join('\n') + state.error, /s3cret/);
 });
 
 test('a cloned site keeps serving when the remote goes away; the error is kept and logged once', async (t) => {

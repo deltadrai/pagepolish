@@ -535,3 +535,19 @@ test('runAgent started with a uid gives the agent no capabilities and no_new_pri
   assert.match(status, /^NoNewPrivs:\s+1$/m);
   for (const set of ['CapInh', 'CapPrm', 'CapEff', 'CapAmb']) assert.match(status, new RegExp(`^${set}:\\s+0+$`, 'm'));
 });
+
+// The server's TMPDIR is its own (in the image <data>/server/tmp); the agent
+// gets its home instead.
+test('runAgent gives the agent its home as TMPDIR, never the server\'s', async () => {
+  const { workdir, home, runDir } = setup();
+  const { agent, events } = fake([{ probe: 'env' }]);
+  const saved = process.env.TMPDIR;
+  process.env.TMPDIR = '/nonexistent/server-tmp';
+  try {
+    await runAgent({ agent, workdir, prompt: 'x', sessionId: null, runDir, home, uid: null, gid: null });
+  } finally {
+    if (saved === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = saved;
+  }
+  const env = JSON.parse(events().find((e) => e.event === 'probe').result);
+  assert.equal(env.TMPDIR, home);
+});

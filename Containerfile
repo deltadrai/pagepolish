@@ -14,7 +14,7 @@ FROM docker.io/library/node:24-trixie-slim@sha256:dba4ec110a0d6a2f5c030319586a23
 # (a process started with a uid keeps no supplementary groups).
 RUN set -eu; \
     apt-get update; \
-    apt-get install -y --no-install-recommends ca-certificates git git-lfs python3 python3-pip tini util-linux; \
+    apt-get install -y --no-install-recommends ca-certificates git python3 python3-pip tini util-linux; \
     rm -rf /var/lib/apt/lists/*; \
     userdel --remove node; \
     groupadd --gid 1002 pagepolish-work; \

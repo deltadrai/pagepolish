@@ -255,3 +255,15 @@ test('parseSettings turns TOML syntax errors into ConfigError and ignores unknow
   const s = parseSettings(`${ROLES}future = 1\n[limits]\nx = 2\n${site('colour = "red"\n')}`);
   assert.equal(s.sites[0].name, 'bom');
 });
+
+// Git URLs reach git's argv, which every process can read in /proc/<pid>/cmdline.
+test('credentials in URLs are refused: state repository, site git, folder webdav', () => {
+  for (const url of ['https://u:t@git.example.com/state.git', 'https://token@git.example.com/state.git', 'file://u:t@localhost/srv/state.git']) {
+    throwsConfig(() => loadEnv({ ...minimalEnv, PAGEPOLISH_STATE_REPO: url }), 'PAGEPOLISH_STATE_REPO', 'PAGEPOLISH_GIT_CREDENTIALS');
+  }
+  assert.equal(loadEnv(minimalEnv).stateRepo, minimalEnv.PAGEPOLISH_STATE_REPO);
+  throwsConfig(() => parseSettings(`${ROLES}[[site]]\nname = "bom"\ngit = "https://u:t@git.example.com/bom.git"\n`), 'site "bom"', 'PAGEPOLISH_GIT_CREDENTIALS');
+  throwsConfig(() => parseSettings(`${ROLES}[[site]]\nname = "bom"\ngit = "http://token@git.example.com/bom.git"\n`), 'site "bom"', 'PAGEPOLISH_GIT_CREDENTIALS');
+  throwsConfig(() => parseSettings(`${ROLES}[folder]\nwebdav = "https://bot:pw@cloud.example.com/dav/"\nuser = "bot"\n`), 'folder.webdav', 'PAGEPOLISH_WEBDAV_PASSWORD');
+  assert.equal(parseSettings(`${ROLES}${site()}`).sites[0].git, 'https://git.example.com/bom.git');
+});

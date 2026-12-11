@@ -33,6 +33,11 @@ function parsePublicUrl(raw) {
   return url;
 }
 
+// Whether a URL carries user:password@ (or just user@). Git URLs end up in
+// git's argv, which any process can read in /proc/<pid>/cmdline.
+// Read from the text, not new URL(), which throws on some of these (file://).
+const hasUserinfo = (raw) => typeof raw === 'string' && /^[a-z][a-z0-9+.-]*:\/\/[^/?#]*@/i.test(raw);
+
 const REQUIRED = [
   'PAGEPOLISH_PUBLIC_URL',
   'PAGEPOLISH_STATE_REPO',
@@ -46,6 +51,9 @@ export function loadEnv(env = process.env) {
   if (missing.length) throw new ConfigError(`missing required environment variables: ${missing.join(', ')}`);
 
   const publicUrl = parsePublicUrl(env.PAGEPOLISH_PUBLIC_URL);
+  if (hasUserinfo(env.PAGEPOLISH_STATE_REPO)) {
+    throw new ConfigError('PAGEPOLISH_STATE_REPO must not hold credentials (user:password@); put them in PAGEPOLISH_GIT_CREDENTIALS');
+  }
   return {
     publicUrl,
     origin: publicUrl.origin,
@@ -127,6 +135,9 @@ function parseSite(raw, index, seen) {
   if (!isGitUrl(raw.git)) {
     throw new ConfigError(`pagepolish.toml: ${where}: git must be an https:// or http:// URL (got ${JSON.stringify(raw.git)})`);
   }
+  if (hasUserinfo(raw.git)) {
+    throw new ConfigError(`pagepolish.toml: ${where}: git must not hold credentials (user:password@); put them in PAGEPOLISH_GIT_CREDENTIALS`);
+  }
   for (const key of ['branch', 'dir']) {
     if (raw[key] !== undefined && (typeof raw[key] !== 'string' || !raw[key])) {
       throw new ConfigError(`pagepolish.toml: ${where}: ${key} must be a non-empty string`);
@@ -151,6 +162,9 @@ function parseFolder(doc) {
   const raw = table(doc, 'folder');
   if (!isHttpUrl(raw.webdav)) {
     throw new ConfigError(`pagepolish.toml: folder.webdav must be an https:// or http:// URL (got ${JSON.stringify(raw.webdav)})`);
+  }
+  if (hasUserinfo(raw.webdav)) {
+    throw new ConfigError('pagepolish.toml: folder.webdav must not hold credentials (user:password@); the user goes in folder.user, the password in PAGEPOLISH_WEBDAV_PASSWORD');
   }
   if (typeof raw.user !== 'string' || !raw.user) throw new ConfigError('pagepolish.toml: folder.user is required');
   return { webdav: raw.webdav, user: raw.user };
