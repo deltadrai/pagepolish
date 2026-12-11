@@ -1,10 +1,21 @@
-// Shared test helpers: temporary directories, bare git repositories and a git
-// server over HTTP (git http-backend as CGI).
+// Shared test helpers: temporary directories, bare git repositories, a git
+// server over HTTP (git http-backend as CGI), and the whole app wired up
+// behind a fake identity provider (startApp) with a cookie-keeping browser.
 import { execFileSync, spawn } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { loadEnv, parseSettings } from '../src/config.mjs';
+import { configureGit } from '../src/git.mjs';
+import { createHandler } from '../src/http.mjs';
+import { Oidc } from '../src/oidc.mjs';
+import { Sites } from '../src/sites.mjs';
+import { WebDav } from '../src/webdav.mjs';
+import { startFakeOidc } from './fake-oidc.mjs';
+import { startFakeWebdav } from './fake-webdav.mjs';
 
 const made = [];
 process.on('exit', () => {
@@ -129,4 +140,129 @@ export async function gitHttpServer(root, { auth } = {}) {
     url: `http://127.0.0.1:${port}`,
     close: () => new Promise((resolve) => { server.close(resolve); server.closeAllConnections(); }),
   };
+}
+
+export const FIXTURE = path.join(path.dirname(fileURLToPath(import.meta.url)), 'fixtures', 'sample');
+
+export function readTree(dir, base = dir) {
+  const files = {};
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const abs = path.join(dir, entry.name);
+    if (entry.isDirectory()) Object.assign(files, readTree(abs, base));
+    else files[path.relative(base, abs)] = fs.readFileSync(abs);
+  }
+  return files;
+}
+
+// A browser: cookies by hand, redirects followed on request.
+export function browser(base) {
+  const jar = new Map();
+  const origin = new URL(base).origin;
+  async function request(url, { method = 'GET', headers = {} } = {}) {
+    const target = new URL(url, base);
+    const cookie = [...jar].map(([k, v]) => `${k}=${v}`).join('; ');
+    const res = await fetch(target, {
+      method, redirect: 'manual', headers: { ...(cookie && target.origin === origin ? { cookie } : {}), ...headers },
+    });
+    if (target.origin === origin) {
+      for (const line of res.headers.getSetCookie()) {
+        const [pair, ...attrs] = line.split('; ');
+        const i = pair.indexOf('=');
+        if (pair.slice(i + 1) === '' || attrs.includes('Max-Age=0')) jar.delete(pair.slice(0, i));
+        else jar.set(pair.slice(0, i), pair.slice(i + 1));
+      }
+    }
+    return res;
+  }
+  async function follow(url) {
+    let res = await request(url);
+    for (let hops = 0; res.status >= 300 && res.status < 400 && hops < 8; hops++) {
+      res = await request(new URL(res.headers.get('location'), new URL(url, base)).toString());
+      url = res.url || url;
+    }
+    return res;
+  }
+  return { request, follow, jar, cookie: () => [...jar].map(([k, v]) => `${k}=${v}`).join('; ') };
+}
+
+// A raw request: fetch() would normalise "/sample/../x".
+export function rawGet(base, rawPath, headers = {}) {
+  const url = new URL(base);
+  return new Promise((resolve, reject) => {
+    http.get({ host: url.hostname, port: url.port, path: rawPath, headers }, (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString() }));
+    }).on('error', reject);
+  });
+}
+
+// The app on an ephemeral port: a fake identity provider with one user, a git
+// server holding the `sample` site (from test/fixtures/sample), and optionally
+// a fake WebDAV server (`dav`: { 'dir/file.html': content } for its root).
+//   groups          the user's groups (the default settings let "pages" view)
+//   toml            settings text, or a function ({ gitServer, dav }) => text
+//   siteGit         the git URL of the `sample` site, instead of the server's
+//   dav             files of the WebDAV folder; adds [folder] to the settings
+//   webdavPassword  what the server is told is the WebDAV password
+//   cacheSeconds    PAGEPOLISH_FOLDER_CACHE_SECONDS
+export async function startApp(t, { groups = ['pages'], toml, siteGit, dav: davFiles, webdavPassword, cacheSeconds } = {}) {
+  const root = tmpDir('bare-');
+  const bare = bareRepo('sample', readTree(FIXTURE), { branch: 'master', root });
+  const gitServer = await gitHttpServer(root);
+  const provider = await startFakeOidc();
+  provider.setUser({ sub: 'anna', name: 'Anna', email: 'anna@example.com', groups });
+  configureGit({ dataDir: tmpDir('data-'), credentials: '', author: { name: 'Pagepolish', email: 'bot@example.com' } });
+  let dav = null;
+  if (davFiles) {
+    const davRoot = tmpDir('dav-');
+    for (const [rel, content] of Object.entries(davFiles)) {
+      fs.mkdirSync(path.dirname(path.join(davRoot, rel)), { recursive: true });
+      fs.writeFileSync(path.join(davRoot, rel), content);
+    }
+    dav = await startFakeWebdav({ root: davRoot });
+  }
+
+  let handler;
+  const server = http.createServer((req, res) => handler(req, res));
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  t.after(async () => {
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+    await provider.close();
+    await gitServer.close();
+    await dav?.close();
+  });
+
+  const env = loadEnv({
+    PAGEPOLISH_PUBLIC_URL: base, PAGEPOLISH_STATE_REPO: 'unused', PAGEPOLISH_OIDC_ISSUER: provider.issuer,
+    PAGEPOLISH_OIDC_CLIENT_ID: 'test-client', PAGEPOLISH_OIDC_CLIENT_SECRET: 'test-secret',
+    ...(dav ? { PAGEPOLISH_WEBDAV_PASSWORD: webdavPassword ?? dav.password } : {}),
+    ...(cacheSeconds === undefined ? {} : { PAGEPOLISH_FOLDER_CACHE_SECONDS: String(cacheSeconds) }),
+  });
+  const folderToml = dav ? `\n[folder]\nwebdav = "${dav.url}"\nuser = "${dav.user}"\n` : '';
+  const settings = parseSettings(typeof toml === 'function' ? toml({ gitServer, dav }) : toml ?? `
+[roles]
+view = ["pages"]
+${folderToml}
+[[site]]
+name = "sample"
+git = "${siteGit ?? `${gitServer.url}/sample.git`}"
+`);
+  const key = crypto.randomBytes(32);
+  const oidc = new Oidc({
+    issuer: provider.issuer, clientId: 'test-client', clientSecret: 'test-secret',
+    redirectUri: `${env.origin}/_pagepolish/callback`, groupsClaim: 'groups', key,
+  });
+  const logs = [];
+  const serverDir = tmpDir('server-');
+  const sites = new Sites({ dataDir: serverDir, log: (m) => logs.push(m) });
+  await sites.apply(settings.sites);
+  const webdav = settings.folder && new WebDav({
+    url: settings.folder.webdav, user: settings.folder.user, password: env.webdavPassword,
+    cacheDir: path.join(serverDir, 'cache'), cacheSeconds: env.folderCacheSeconds, log: (m) => logs.push(m),
+  });
+  handler = createHandler({ env, settings: () => settings, key, oidc, sites, webdav: () => webdav, log: (m) => logs.push(m) });
+  return { base, bare, sites, serverDir, settings, provider, logs, env, gitServer, dav, webdav, browser: () => browser(base) };
 }

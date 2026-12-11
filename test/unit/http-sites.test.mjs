@@ -1,118 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import crypto from 'node:crypto';
 import fs from 'node:fs';
-import http from 'node:http';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { loadEnv, parseSettings } from '../../src/config.mjs';
 import { configureGit } from '../../src/git.mjs';
-import { createHandler } from '../../src/http.mjs';
-import { Oidc } from '../../src/oidc.mjs';
 import { Sites } from '../../src/sites.mjs';
-import { bareRepo, gitHttpServer, sh, tmpDir } from '../helpers.mjs';
+import { bareRepo, FIXTURE, gitHttpServer, rawGet, sh, startApp as setup, tmpDir } from '../helpers.mjs';
 import { startFakeOidc } from '../fake-oidc.mjs';
 
-const FIXTURE = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'fixtures', 'sample');
 const PAGE = '/sample/001%20beispiel-blatt-%C3%BC%C3%97.html';
 const BAR = '<script src="/_pagepolish/bar.js" defer></script>';
-
-function readTree(dir, base = dir) {
-  const files = {};
-  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-    const abs = path.join(dir, entry.name);
-    if (entry.isDirectory()) Object.assign(files, readTree(abs, base));
-    else files[path.relative(base, abs)] = fs.readFileSync(abs);
-  }
-  return files;
-}
-
-// A browser: cookies by hand, redirects followed on request.
-function browser(base) {
-  const jar = new Map();
-  const origin = new URL(base).origin;
-  async function request(url, { method = 'GET', headers = {} } = {}) {
-    const target = new URL(url, base);
-    const cookie = [...jar].map(([k, v]) => `${k}=${v}`).join('; ');
-    const res = await fetch(target, {
-      method, redirect: 'manual', headers: { ...(cookie && target.origin === origin ? { cookie } : {}), ...headers },
-    });
-    if (target.origin === origin) {
-      for (const line of res.headers.getSetCookie()) {
-        const [pair, ...attrs] = line.split('; ');
-        const i = pair.indexOf('=');
-        if (pair.slice(i + 1) === '' || attrs.includes('Max-Age=0')) jar.delete(pair.slice(0, i));
-        else jar.set(pair.slice(0, i), pair.slice(i + 1));
-      }
-    }
-    return res;
-  }
-  async function follow(url) {
-    let res = await request(url);
-    for (let hops = 0; res.status >= 300 && res.status < 400 && hops < 8; hops++) {
-      res = await request(new URL(res.headers.get('location'), new URL(url, base)).toString());
-      url = res.url || url;
-    }
-    return res;
-  }
-  return { request, follow, jar, cookie: () => [...jar].map(([k, v]) => `${k}=${v}`).join('; ') };
-}
-
-async function setup(t, { groups = ['pages'], toml, siteGit } = {}) {
-  const root = tmpDir('bare-');
-  const bare = bareRepo('sample', readTree(FIXTURE), { branch: 'master', root });
-  const gitServer = await gitHttpServer(root);
-  const provider = await startFakeOidc();
-  provider.setUser({ sub: 'anna', name: 'Anna', email: 'anna@example.com', groups });
-  configureGit({ dataDir: tmpDir('data-'), credentials: '', author: { name: 'Pagepolish', email: 'bot@example.com' } });
-
-  let handler;
-  const server = http.createServer((req, res) => handler(req, res));
-  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-  const base = `http://127.0.0.1:${server.address().port}`;
-  t.after(async () => {
-    server.closeAllConnections();
-    await new Promise((resolve) => server.close(resolve));
-    await provider.close();
-    await gitServer.close();
-  });
-
-  const env = loadEnv({
-    PAGEPOLISH_PUBLIC_URL: base, PAGEPOLISH_STATE_REPO: 'unused', PAGEPOLISH_OIDC_ISSUER: provider.issuer,
-    PAGEPOLISH_OIDC_CLIENT_ID: 'test-client', PAGEPOLISH_OIDC_CLIENT_SECRET: 'test-secret',
-  });
-  const settings = parseSettings(toml ?? `
-[roles]
-view = ["pages"]
-
-[[site]]
-name = "sample"
-git = "${siteGit ?? `${gitServer.url}/sample.git`}"
-`);
-  const key = crypto.randomBytes(32);
-  const oidc = new Oidc({
-    issuer: provider.issuer, clientId: 'test-client', clientSecret: 'test-secret',
-    redirectUri: `${env.origin}/_pagepolish/callback`, groupsClaim: 'groups', key,
-  });
-  const logs = [];
-  const serverDir = tmpDir('server-');
-  const sites = new Sites({ dataDir: serverDir, log: (m) => logs.push(m) });
-  await sites.apply(settings.sites);
-  handler = createHandler({ env, settings: () => settings, key, oidc, sites, log: (m) => logs.push(m) });
-  return { base, bare, sites, serverDir, settings, provider, logs, env, gitServer, browser: () => browser(base) };
-}
-
-// A raw request: fetch() would normalise "/sample/../x".
-function rawGet(base, rawPath, headers = {}) {
-  const url = new URL(base);
-  return new Promise((resolve, reject) => {
-    http.get({ host: url.hostname, port: url.port, path: rawPath, headers }, (res) => {
-      const chunks = [];
-      res.on('data', (c) => chunks.push(c));
-      res.on('end', () => resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString() }));
-    }).on('error', reject);
-  });
-}
 
 test('git site served behind login', async (t) => {
   const { base, browser: newBrowser } = await setup(t);

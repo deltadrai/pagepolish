@@ -1,6 +1,7 @@
 // pagepolish: loads the configuration, opens the state repository, mirrors the
 // sites and serves them. Layout under PAGEPOLISH_DATA_DIR/server: state/ (the
-// state clone), sites/<name>/ (site clones), session.key, git-credentials.
+// state clone), sites/<name>/ (site clones), cache/ (WebDAV folder files),
+// session.key, git-credentials.
 import http from 'node:http';
 import path from 'node:path';
 import { ConfigError, loadEnv, parseSettings } from './src/config.mjs';
@@ -10,6 +11,7 @@ import { Oidc } from './src/oidc.mjs';
 import { loadOrCreateKey } from './src/session.mjs';
 import { Sites } from './src/sites.mjs';
 import { StateRepo } from './src/state.mjs';
+import { WebDav } from './src/webdav.mjs';
 
 const log = (message) => console.error(`[pagepolish] ${message}`);
 const fatal = (message) => {
@@ -61,7 +63,18 @@ const oidc = new Oidc({
 const sites = new Sites({ dataDir: serverDir });
 await sites.apply(settings.sites);
 
-const server = http.createServer(createHandler({ env, settings: () => settings, key, oidc, sites, state }));
+const makeWebdav = (folder) => folder && new WebDav({
+  url: folder.webdav,
+  user: folder.user,
+  password: env.webdavPassword,
+  cacheDir: path.join(serverDir, 'cache'),
+  cacheSeconds: env.folderCacheSeconds,
+  log,
+});
+const folderKey = (folder) => folder && `${folder.webdav}\n${folder.user}`;
+let webdav = makeWebdav(settings.folder);
+
+const server = http.createServer(createHandler({ env, settings: () => settings, key, oidc, sites, state, webdav: () => webdav }));
 await new Promise((resolve, reject) => {
   server.once('error', reject);
   server.listen(env.port, env.host, resolve);
@@ -80,6 +93,9 @@ async function poll() {
       try {
         const next = loadSettings(state);
         await sites.apply(next.sites);
+        // A new instance for another folder; the old one's cache entries are
+        // tied to its URL and user and are not served to the new one.
+        if (folderKey(next.folder) !== folderKey(settings.folder)) webdav = makeWebdav(next.folder);
         settings = next;
         log('pagepolish.toml reloaded');
       } catch (error) {

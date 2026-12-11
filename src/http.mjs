@@ -5,10 +5,13 @@
 //   /_pagepolish/api/…            JSON API (401 without a session)
 //   /                             the sites the user may view
 //   /<site>/<path>                the live site, with the bar injected
+//   any other path                the WebDAV folder, if one is configured
 import crypto from 'node:crypto';
+import path from 'node:path';
 import { clearLoginCookie } from './oidc.mjs';
-import { BASE_HEADERS, isHtml, resolveFile, sendFile } from './serve.mjs';
+import { BASE_HEADERS, isHtml, resolveFile, sendBuffer, sendFile } from './serve.mjs';
 import { clearSessionCookie, readSession, rolesFor, sessionCookie } from './session.mjs';
+import { WebDavError } from './webdav.mjs';
 
 const API = '/_pagepolish/api/';
 const NO_STORE = { 'Cache-Control': 'no-store' };
@@ -141,12 +144,8 @@ export function createHandler(ctx) {
     page(res, 200, 'Sites', items ? `<ul>${items}</ul>` : '<p>No sites are set up yet.</p>');
   }
 
-  async function site(req, res, url, pathname) {
-    const parsed = pathSegments(pathname);
-    if (parsed.status) return text(res, parsed.status, parsed.status === 400 ? 'Bad path' : 'Not found');
-    const [name, ...rest] = parsed.segments;
+  async function site(req, res, url, pathname, [name, ...rest]) {
     const state = sites.get(name);
-    if (!state) return text(res, 404, 'Not found');
     if (rest.length === 0) return redirect(res, 301, `${pathname}/${url.search}`);
     if (!state.siteDir) return text(res, 503, 'This site is temporarily unavailable.');
 
@@ -163,6 +162,42 @@ export function createHandler(ctx) {
       if (error.code === 'ENOENT') return text(res, 404, 'Not found');
       throw error;
     }
+  }
+
+  // A page or file of the WebDAV folder. Returns false, having sent nothing,
+  // for "/" when the folder has no index page or cannot be read: the caller
+  // shows the site list instead.
+  async function folder(req, res, url, pathname, segments, webdav) {
+    const isDir = segments[segments.length - 1] === '';
+    const rel = (isDir ? [...segments.slice(0, -1), 'index.html'] : segments).join('/');
+    let file;
+    try {
+      file = await webdav.get(rel);
+      if (!file && !isDir && !path.extname(segments[segments.length - 1]) && await webdav.get(`${rel}/index.html`)) {
+        return redirect(res, 301, `${pathname}/${url.search}`);
+      }
+    } catch (error) {
+      if (!(error instanceof WebDavError)) throw error; // the client has logged it
+      if (pathname === '/') return false;
+      return text(res, 502, 'The folder is temporarily unavailable.');
+    }
+    if (!file) return pathname === '/' ? false : text(res, 404, 'Not found');
+    sendBuffer(req, res, file.body, { html: isHtml(rel), type: file.type });
+    return true;
+  }
+
+  // Everything below "/" that is not the app: a git site (whose name shadows a
+  // folder of the same name), else the folder, else the site list or a 404.
+  async function content(req, res, url, pathname) {
+    const parsed = pathSegments(pathname);
+    if (parsed.status) return text(res, parsed.status, parsed.status === 400 ? 'Bad path' : 'Not found');
+    const { segments } = parsed;
+    if (sites.get(segments[0])) return site(req, res, url, pathname, segments);
+    if (segments[0] === '_pagepolish') return text(res, 404, 'Not found');
+    const webdav = ctx.webdav?.();
+    if (webdav && await folder(req, res, url, pathname, segments, webdav) !== false) return;
+    if (pathname === '/') return home(res);
+    return text(res, 404, 'Not found');
   }
 
   return async function handle(req, res) {
@@ -194,8 +229,7 @@ export function createHandler(ctx) {
         return page(res, 403, 'No access', '<p>Your account is not allowed to view these sites.</p>');
       }
       if (pathname.startsWith(API)) return json(res, 404, { error: 'Not found' });
-      if (pathname === '/') return home(res);
-      return await site(req, res, url, pathname);
+      return await content(req, res, url, pathname);
     } catch (error) {
       log(`${method} ${pathname} failed: ${error.stack ?? error}`);
       if (!res.headersSent) text(res, 500, 'Internal error');
