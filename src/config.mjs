@@ -1,0 +1,179 @@
+import { parse } from 'smol-toml';
+
+export class ConfigError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'ConfigError';
+  }
+}
+
+// An unset or empty variable counts as absent (compose files often pass '').
+const read = (env, name, fallback) => (env[name] === undefined || env[name] === '' ? fallback : env[name]);
+
+function positiveInt(env, name, fallback) {
+  const raw = read(env, name, undefined);
+  if (raw === undefined) return fallback;
+  const n = Number(raw);
+  if (!/^\d+$/.test(raw) || !Number.isSafeInteger(n) || n < 1) {
+    throw new ConfigError(`${name} must be a positive integer, got "${raw}"`);
+  }
+  return n;
+}
+
+function parsePublicUrl(raw) {
+  let url;
+  try {
+    url = new URL(raw);
+  } catch {
+    throw new ConfigError(`PAGEPOLISH_PUBLIC_URL must be an http(s) URL, got "${raw}"`);
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+    throw new ConfigError(`PAGEPOLISH_PUBLIC_URL must be an http(s) URL, got "${raw}"`);
+  }
+  return url;
+}
+
+const REQUIRED = [
+  'PAGEPOLISH_PUBLIC_URL',
+  'PAGEPOLISH_STATE_REPO',
+  'PAGEPOLISH_OIDC_ISSUER',
+  'PAGEPOLISH_OIDC_CLIENT_ID',
+  'PAGEPOLISH_OIDC_CLIENT_SECRET',
+];
+
+export function loadEnv(env = process.env) {
+  const missing = REQUIRED.filter((k) => read(env, k, undefined) === undefined);
+  if (missing.length) throw new ConfigError(`missing required environment variables: ${missing.join(', ')}`);
+
+  const publicUrl = parsePublicUrl(env.PAGEPOLISH_PUBLIC_URL);
+  return {
+    publicUrl,
+    origin: publicUrl.origin,
+    stateRepo: env.PAGEPOLISH_STATE_REPO,
+    dataDir: read(env, 'PAGEPOLISH_DATA_DIR', './data'),
+    host: read(env, 'PAGEPOLISH_HOST', '0.0.0.0'),
+    port: positiveInt(env, 'PAGEPOLISH_PORT', 8080),
+    oidc: {
+      issuer: env.PAGEPOLISH_OIDC_ISSUER,
+      clientId: env.PAGEPOLISH_OIDC_CLIENT_ID,
+      clientSecret: env.PAGEPOLISH_OIDC_CLIENT_SECRET,
+      groupsClaim: read(env, 'PAGEPOLISH_OIDC_GROUPS_CLAIM', 'groups'),
+    },
+    gitCredentials: read(env, 'PAGEPOLISH_GIT_CREDENTIALS', ''),
+    webdavPassword: read(env, 'PAGEPOLISH_WEBDAV_PASSWORD', ''),
+    pollSeconds: positiveInt(env, 'PAGEPOLISH_POLL_SECONDS', 120),
+    statePushSeconds: positiveInt(env, 'PAGEPOLISH_STATE_PUSH_SECONDS', 60),
+    folderCacheSeconds: positiveInt(env, 'PAGEPOLISH_FOLDER_CACHE_SECONDS', 10),
+    sessionHours: positiveInt(env, 'PAGEPOLISH_SESSION_HOURS', 12),
+    agentUser: read(env, 'PAGEPOLISH_AGENT_USER', 'pagepolish-agent'),
+    unsafeSameUser: ['1', 'true'].includes(read(env, 'PAGEPOLISH_UNSAFE_SAME_USER', '0')),
+    gitAuthor: {
+      name: read(env, 'PAGEPOLISH_GIT_AUTHOR_NAME', 'pagepolish'),
+      email: read(env, 'PAGEPOLISH_GIT_AUTHOR_EMAIL', 'pagepolish@localhost'),
+    },
+  };
+}
+
+// ---- pagepolish.toml ----
+
+const SITE_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const isTable = (v) => typeof v === 'object' && v !== null && !Array.isArray(v);
+const isStringList = (v) => Array.isArray(v) && v.every((x) => typeof x === 'string');
+const isHttpUrl = (v) => {
+  if (typeof v !== 'string') return false;
+  try {
+    return ['http:', 'https:'].includes(new URL(v).protocol);
+  } catch {
+    return false;
+  }
+};
+// file:// and absolute paths exist so tests can use local repositories.
+const isGitUrl = (v) => isHttpUrl(v) || (typeof v === 'string' && (v.startsWith('file://') || v.startsWith('/')));
+
+function table(doc, key) {
+  const v = doc[key];
+  if (v === undefined) return {};
+  if (!isTable(v)) throw new ConfigError(`pagepolish.toml: [${key}] must be a table`);
+  return v;
+}
+
+function parseRoles(doc) {
+  const raw = table(doc, 'roles');
+  const roles = {};
+  for (const key of ['view', 'comment', 'edit']) {
+    const v = raw[key] ?? [];
+    if (!isStringList(v)) throw new ConfigError(`pagepolish.toml: roles.${key} must be a list of strings`);
+    roles[key] = v;
+  }
+  if (!roles.view.length && !roles.comment.length && !roles.edit.length) {
+    throw new ConfigError('pagepolish.toml: [roles] needs at least one group in roles.view, roles.comment or roles.edit');
+  }
+  return roles;
+}
+
+function parseSite(raw, index, seen) {
+  if (!isTable(raw)) throw new ConfigError(`pagepolish.toml: site #${index + 1} must be a table`);
+  const { name } = raw;
+  const where = typeof name === 'string' && name ? `site "${name}"` : `site #${index + 1}`;
+  if (typeof name !== 'string' || !SITE_NAME.test(name)) {
+    throw new ConfigError(`pagepolish.toml: ${where}: name must match ${SITE_NAME} (got ${JSON.stringify(name)})`);
+  }
+  if (name === '_pagepolish') throw new ConfigError(`pagepolish.toml: ${where}: name "_pagepolish" is reserved`);
+  if (seen.has(name)) throw new ConfigError(`pagepolish.toml: duplicate site name "${name}"`);
+  seen.add(name);
+  if (!isGitUrl(raw.git)) {
+    throw new ConfigError(`pagepolish.toml: ${where}: git must be an https:// or http:// URL (got ${JSON.stringify(raw.git)})`);
+  }
+  for (const key of ['branch', 'dir']) {
+    if (raw[key] !== undefined && (typeof raw[key] !== 'string' || !raw[key])) {
+      throw new ConfigError(`pagepolish.toml: ${where}: ${key} must be a non-empty string`);
+    }
+  }
+  const publish = raw.publish ?? 'push';
+  if (publish !== 'push' && publish !== 'branch') {
+    throw new ConfigError(`pagepolish.toml: ${where}: publish must be "push" or "branch" (got ${JSON.stringify(publish)})`);
+  }
+  return { name, git: raw.git, branch: raw.branch ?? null, dir: raw.dir ?? null, publish };
+}
+
+function parseSites(doc) {
+  const raw = doc.site ?? [];
+  if (!Array.isArray(raw)) throw new ConfigError('pagepolish.toml: [[site]] must be an array of tables');
+  const seen = new Set();
+  return raw.map((s, i) => parseSite(s, i, seen));
+}
+
+function parseFolder(doc) {
+  if (doc.folder === undefined) return null;
+  const raw = table(doc, 'folder');
+  if (!isHttpUrl(raw.webdav)) {
+    throw new ConfigError(`pagepolish.toml: folder.webdav must be an https:// or http:// URL (got ${JSON.stringify(raw.webdav)})`);
+  }
+  if (typeof raw.user !== 'string' || !raw.user) throw new ConfigError('pagepolish.toml: folder.user is required');
+  return { webdav: raw.webdav, user: raw.user };
+}
+
+function parseAgent(doc) {
+  const raw = table(doc, 'agent');
+  const command = raw.command ?? ['vibe-acp'];
+  if (!isStringList(command) || !command.length || command.some((x) => !x)) {
+    throw new ConfigError('pagepolish.toml: agent.command must be a non-empty list of non-empty strings');
+  }
+  const env = raw.env ?? [];
+  if (!isStringList(env)) throw new ConfigError('pagepolish.toml: agent.env must be a list of strings');
+  const timeLimit = raw.time_limit ?? 900;
+  if (!Number.isSafeInteger(timeLimit) || timeLimit < 1) {
+    throw new ConfigError('pagepolish.toml: agent.time_limit must be a positive integer (seconds)');
+  }
+  return { command, env, timeLimit };
+}
+
+export function parseSettings(text) {
+  let doc;
+  try {
+    doc = parse(text);
+  } catch (err) {
+    throw new ConfigError(`pagepolish.toml: syntax error: ${err.message}`);
+  }
+  return { roles: parseRoles(doc), sites: parseSites(doc), folder: parseFolder(doc), agent: parseAgent(doc) };
+}
