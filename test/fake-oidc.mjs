@@ -20,13 +20,16 @@ function readBody(req) {
 // Options: port; clientId, clientSecret, groupsClaim (defaults below);
 // discoveryIssuer (advertise a different issuer); omitFromDiscovery (field
 // names to leave out); discoveryOverrides (fields to replace). setClaims() merges extra or overriding claims into the
-// next ID tokens (use it to break iss, aud, exp or nonce).
+// next ID tokens (use it to break iss, aud, exp or nonce). setUser() names who
+// signs in next; addUser() adds a user that a browser picks with the cookie
+// `fake_oidc_user=<sub>` (so several browsers sign in as different people).
 export async function startFakeOidc({
   port = 0, clientId = 'test-client', clientSecret = 'test-secret', groupsClaim = 'groups',
   discoveryIssuer, omitFromDiscovery = [], discoveryOverrides = {},
 } = {}) {
   let user = { sub: 'anna', name: 'Anna', email: 'anna@example.com', groups: [] };
   let claims = {};
+  const users = new Map();
   const codes = new Map();
   let issuer = '';
 
@@ -34,15 +37,18 @@ export async function startFakeOidc({
     res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify({ error }));
   };
 
-  function authorize(url, res) {
+  function authorize(req, url, res) {
     const q = url.searchParams;
+    const picked = /(?:^|;\s*)fake_oidc_user=([^;]*)/.exec(req.headers.cookie || '');
     const challenge = q.get('code_challenge');
     if (q.get('response_type') !== 'code' || q.get('client_id') !== clientId || !q.get('redirect_uri')
       || !challenge || q.get('code_challenge_method') !== 'S256' || !q.get('state') || !q.get('nonce')) {
       return fail(res, 400, 'invalid_request');
     }
     const code = crypto.randomBytes(16).toString('base64url');
-    codes.set(code, { nonce: q.get('nonce'), challenge, redirectUri: q.get('redirect_uri'), user });
+    codes.set(code, {
+      nonce: q.get('nonce'), challenge, redirectUri: q.get('redirect_uri'), user: (picked && users.get(picked[1])) || user,
+    });
     const back = new URL(q.get('redirect_uri'));
     back.searchParams.set('code', code);
     back.searchParams.set('state', q.get('state'));
@@ -89,7 +95,7 @@ export async function startFakeOidc({
       for (const field of omitFromDiscovery) delete doc[field];
       res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(doc));
     } else if (req.method === 'GET' && url.pathname === '/authorize') {
-      authorize(url, res);
+      authorize(req, url, res);
     } else if (req.method === 'POST' && url.pathname === '/token') {
       await token(req, res);
     } else {
@@ -102,6 +108,7 @@ export async function startFakeOidc({
   return {
     issuer,
     setUser(next) { user = { ...next }; },
+    addUser(next) { users.set(next.sub, { ...next }); },
     setClaims(next) { claims = { ...next }; },
     close: () => new Promise((resolve) => { server.close(resolve); server.closeAllConnections(); }),
   };

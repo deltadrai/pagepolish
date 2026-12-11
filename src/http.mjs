@@ -2,7 +2,10 @@
 //   /healthz                      liveness, no login
 //   /_pagepolish/login|callback   OIDC sign-in
 //   /_pagepolish/logout           POST
+//   /_pagepolish/bar.js           the bar, on every page (401 without a session)
+//   /_pagepolish/annotate.js      the vendored Annotate client (same)
 //   /_pagepolish/api/…            JSON API (401 without a session)
+//   /_pagepolish/api/me?path=…    the user and the discussion of that page
 //   /_pagepolish/api/v1/annotate/reviews/<scope>/…   Annotate's comment sync
 //   /                             the sites the user may view
 //   /<site>/<path>                the live site, with the bar injected
@@ -17,6 +20,11 @@ import { WebDavError } from './webdav.mjs';
 
 const API = '/_pagepolish/api/';
 const ANNOTATE = `${API}v1/annotate/reviews/`;
+const ROOT = path.join(import.meta.dirname, '..');
+const SCRIPTS = {
+  '/_pagepolish/bar.js': path.join(ROOT, 'public', 'bar.js'),
+  '/_pagepolish/annotate.js': path.join(ROOT, 'vendor', 'annotate', 'annotate.js'),
+};
 const NO_STORE = { 'Cache-Control': 'no-store' };
 
 function send(res, status, body, headers = {}) {
@@ -189,6 +197,33 @@ export function createHandler(ctx) {
     return ctx.canSeeReview?.(user, scope) ?? false;
   }
 
+  // Where the discussion of the page at `pathname` (raw, as the browser has
+  // it) lives: a git site's live pages or the folder. Pages are decoded paths
+  // relative to the site or folder root; a directory means its index.html.
+  // Null for a path that is neither; a status for a bad path.
+  function pageContext(pathname) {
+    if (typeof pathname !== 'string' || !pathname.startsWith('/')) return { status: 400 };
+    const parsed = pathSegments(pathname);
+    if (parsed.status) return parsed;
+    const { segments } = parsed;
+    const pageOf = (parts) => (!parts.length || parts[parts.length - 1] === '' ? [...parts.slice(0, -1), 'index.html'] : parts).join('/');
+    const live = `/${segments.map(encodeURIComponent).join('/')}`;
+    if (sites.get(segments[0])) {
+      return { context: { kind: 'site', site: segments[0], scope: `live~${segments[0]}`, page: pageOf(segments.slice(1)), live } };
+    }
+    if (segments[0] === '_pagepolish' || !ctx.settings().folder) return { context: null };
+    return { context: { kind: 'folder', site: null, scope: 'folder', page: pageOf(segments), live } };
+  }
+
+  // GET /_pagepolish/api/me?path=<pathname>: what the bar needs. The bearer
+  // token is not required here; this is how the bar gets it.
+  function me(res, user, url) {
+    const { status, context } = pageContext(url.searchParams.get('path'));
+    if (status) return json(res, status, { error: status === 400 ? 'Bad path' : 'Not found' });
+    if (context) context.openThreads = user.roles.edit ? ctx.comments.openThreads(context.scope).length : 0;
+    json(res, 200, { user: { id: user.id, name: user.name, roles: user.roles }, token: user.token, context });
+  }
+
   // /_pagepolish/api/v1/annotate/reviews/<scope>/<sub…>
   function annotate(req, res, user, pathname) {
     const parsed = pathSegments(pathname);
@@ -233,15 +268,21 @@ export function createHandler(ctx) {
         return text(res, 405, 'Method not allowed');
       }
 
+      // Scripts are not pages: without a session they are refused, not redirected.
+      const script = Object.hasOwn(SCRIPTS, pathname) && SCRIPTS[pathname];
       const user = identify(req, ctx);
       if (!user) {
         if (pathname.startsWith(API)) return json(res, 401, { error: 'Not signed in' });
+        if (script) return text(res, 401, 'Not signed in');
         return redirect(res, 302, `/_pagepolish/login?next=${encodeURIComponent(req.url)}`);
       }
       if (!user.roles.view) {
         if (pathname.startsWith(API)) return json(res, 403, { error: 'No access' });
+        if (script) return text(res, 403, 'No access');
         return page(res, 403, 'No access', '<p>Your account is not allowed to view these sites.</p>');
       }
+      if (script) return await sendFile(req, res, script, { html: false });
+      if (pathname === `${API}me`) return me(res, user, url);
       if (pathname.startsWith(ANNOTATE)) return await annotate(req, res, user, pathname);
       if (pathname.startsWith(API)) return json(res, 404, { error: 'Not found' });
       return await content(req, res, url, pathname);
