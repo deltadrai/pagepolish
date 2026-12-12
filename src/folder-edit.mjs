@@ -157,7 +157,7 @@ export class FolderEdits {
   send(user, page) {
     if (!user.roles?.edit) throw new FolderEditError(403, 'Editing is not allowed for this account');
     this.#file(page);
-    if (this.#running.has(page)) throw new FolderEditError(409, 'The agent is already working on this page');
+    if (this.#running.has(page)) throw new FolderEditError(409, 'The polisher is already working on this page');
     const threads = this.comments.openThreads(SCOPE).filter((t) => t.page === page);
     if (!threads.length) throw new FolderEditError(409, 'There are no open threads to send');
     const job = {
@@ -190,7 +190,7 @@ export class FolderEdits {
     let work = null;
     const finish = (status, message) => Object.assign(job, { status, message });
     try {
-      if (!this.agent.ready) return finish('failed', `The agent is not available (${this.agent.reason ?? 'unknown reason'}).`);
+      if (!this.agent.ready) return finish('failed', `The polisher is not available (${this.agent.reason ?? 'unknown reason'}).`);
       const webdav = this.webdav();
       if (!webdav) return finish('failed', 'No folder is configured.');
 
@@ -211,14 +211,14 @@ export class FolderEdits {
       const result = await this.agent.run({ workdir: work, prompt, sessionId: null, runName: `folder-${job.id}` });
       if (result.error || result.stopReason !== 'end_turn') {
         this.log(`the agent did not finish the edit of ${job.page}: ${result.error ?? result.stopReason}`);
-        return finish('failed', 'The agent did not finish; nothing was changed.');
+        return finish('failed', 'The polisher did not finish; nothing was changed.');
       }
 
       const diff = await diffWorkdir(work, prepared.snapshot, staging);
-      if (diff.limit) return finish('refused', `The agent changed too much (${diff.limit}); nothing was changed.`);
+      if (diff.limit) return finish('refused', `The polisher changed too much (${diff.limit}); nothing was changed.`);
       const others = [...diff.added, ...diff.deleted, ...diff.dotfiles, ...diff.special];
       if (others.length) {
-        return finish('refused', `The agent created, deleted or touched files it may not (${listed(others)}); nothing was changed.`);
+        return finish('refused', `The polisher created, deleted or touched files it may not (${listed(others)}); nothing was changed.`);
       }
       const after = new Map();
       for (const rel of diff.modified) after.set(rel, await readRegular(path.join(work, rel), CHANGED_FILE_MAX));
@@ -228,7 +228,7 @@ export class FolderEdits {
       job.files = diff.modified;
       if (!diff.modified.length) {
         this.#answer(threads, result.text);
-        return finish('done', 'The agent changed nothing.');
+        return finish('done', 'The polisher changed nothing.');
       }
       const before = new Map(diff.modified.map((rel) => [rel, originals.get(rel).body]));
       const changes = textChanges(diff.modified, before, after);

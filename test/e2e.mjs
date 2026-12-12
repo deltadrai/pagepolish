@@ -445,7 +445,7 @@ async function barGates() {
   // A round with warnings: no reload, the warnings and the button.
   me = onPreview('running', false, round());
   await who.page.goto(`http://bar.test${PREVIEW}`);
-  check(await barShows(who, '.status', /^Round 1: The agent is revising the page …$/), 'bar alone: the preview of a running round');
+  check(await barShows(who, '.status', /^Round 1: The polisher is revising the page …$/), 'bar alone: the preview of a running round');
   me = onPreview('ready', true, WARNED);
   check(await barShows(who, '.warnings', /^Round 1: reviewer: adds a tracking pixel$/, 10_000), 'bar alone: a round with warnings shows them');
   await sleep(4000);
@@ -457,7 +457,7 @@ async function barGates() {
   // clean. Round 1's warnings still hold the preview for her: no reload.
   me = onPreview('running', true, WARNED, round({ n: 2 }));
   await poke();
-  check(await barShows(who, '.status', /^Round 2: The agent is revising the page …$/), 'bar alone: round 2 runs from the held page');
+  check(await barShows(who, '.status', /^Round 2: The polisher is revising the page …$/), 'bar alone: round 2 runs from the held page');
   me = onPreview('ready', true, WARNED, done([], 2));
   check(await barShows(who, '.status', /^Round 2: Preview ready$/), 'bar alone: round 2 ends without warnings of its own');
   await sleep(4000);
@@ -519,6 +519,59 @@ async function barGates() {
   };
   await who.page.goto('http://bar.test/p.html');
   check(await barShows(who, '.message', new RegExp(`^${message.replace(/\./g, '\\.')}$`)), 'bar alone: a finished folder edit shows its message');
+  await context.close();
+}
+
+// While the polisher works, its toolbar button and the collapsed Review pill
+// pulse; the badge is not the signal (it only counts threads or says "!").
+// Annotate's interface is stood in for by the few elements the bar attaches
+// to, and api/me is scripted, so the check needs no agent run.
+async function polisherWorking() {
+  const context = await browser.newContext({ locale: 'en-US' });
+  const bar = fs.readFileSync(path.join(repoRoot, 'public', 'bar.js'), 'utf8');
+  let me = null;
+  await context.route('http://marks.test/**', (route) => {
+    const { pathname } = new URL(route.request().url());
+    if (pathname === '/_pagepolish/bar.js') return route.fulfill({ contentType: 'text/javascript; charset=utf-8', body: bar });
+    if (pathname === '/_pagepolish/api/me') return route.fulfill({ contentType: 'application/json', body: JSON.stringify(me) });
+    return route.fulfill({ contentType: 'text/html; charset=utf-8', body: '<!doctype html><html><body><h1>Seite</h1>'
+      + '<div id="__an_host"><div id="__an_root"><div id="__an_bar"><button aria-label="Comments"></button></div>'
+      + '<div id="__an_panel"><div id="__an_list"></div><div id="__an_foot"></div></div></div><button id="__an_launch">Review</button></div>'
+      + '<script>window.Annotate = { config: null, init(c) { this.config = c; return this; }, open() {} };</script>'
+      + '<script src="/_pagepolish/bar.js" defer></script></body></html>' });
+  });
+  const page = await context.newPage();
+  const ID = '0123456789';
+  const user = { id: 'anna', name: 'Anna', roles: { view: true, comment: true, edit: true } };
+  const onPreview = (phase, rounds) => ({
+    user, token: 't', context: { kind: 'preview', site: 'sample', scope: ID, page: 'a.html', live: '/sample/a.html', openThreads: 0 },
+    reviews: [{ id: ID, site: 'sample', requester: 'Anna', status: 'open', phase, held: false, preview: `/_pagepolish/preview/${ID}/`, error: null, notice: null, rounds }],
+  });
+  me = onPreview('running', [{ n: 1, status: 'running', files: [], summary: '', warnings: [], commit: null, error: null }]);
+  await page.goto(`http://marks.test/_pagepolish/preview/${ID}/a.html`);
+  const button = page.locator('#__an_bar button[data-pp="agent"]');
+  const marks = () => page.evaluate(() => {
+    const b = document.querySelector('#__an_bar button[data-pp="agent"]');
+    const launch = document.getElementById('__an_launch');
+    const badge = b?.querySelector('.an-count');
+    return {
+      state: b?.getAttribute('data-pp-state'), busy: b?.getAttribute('aria-busy'), label: b?.getAttribute('aria-label'),
+      pulse: b ? getComputedStyle(b).animationName : '', badge: badge && badge.style.display !== 'none' ? badge.textContent : '',
+      badgeState: badge?.getAttribute('data-pp-state') ?? null, launch: launch.hasAttribute('data-pp-busy'), launchPulse: getComputedStyle(launch).animationName,
+    };
+  });
+  const working = await until(async () => { const m = await marks(); return m.state === 'busy' ? m : null; });
+  check(Boolean(working) && working.pulse === '__pp_pulse' && working.busy === 'true' && /The polisher is working/.test(working.label),
+    `polisher working: the toolbar button pulses (${JSON.stringify(working)})`);
+  check(Boolean(working) && working.badge === '' && working.badgeState === null, 'polisher working: the badge is not the signal');
+  check(Boolean(working) && working.launch && working.launchPulse === '__pp_pulse', 'polisher working: the collapsed Review pill pulses');
+  check(await barShows({ page }, '.status', /^Round 1: The polisher is revising the page …$/), 'polisher working: the section says the polisher is revising');
+  check(/^Polisher/.test(await button.getAttribute('aria-label')) && await inBar({ page }, '.head').innerText() === 'POLISHER',
+    'polisher working: the bot is called the polisher');
+  me = onPreview('ready', [{ n: 1, status: 'ready', files: [], summary: 'Nichts.', warnings: [], commit: null, error: null }]);
+  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+  const idle = await until(async () => { const m = await marks(); return m.state == null && !m.launch ? m : null; });
+  check(Boolean(idle) && idle.pulse === 'none' && idle.busy === 'false', 'polisher working: done, nothing pulses');
   await context.close();
 }
 
@@ -608,6 +661,7 @@ try {
   check(await until(async () => (await fetch(`${BASE}/healthz`)).ok, 30_000, 200), 'the server starts');
   browser = await chromium.launch();
   await barGates();
+  await polisherWorking();
   const anna = await person('anna', 'de-DE');
   const ben = await person('ben', 'en-US');
 

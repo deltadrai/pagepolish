@@ -37,9 +37,10 @@ flowchart LR
 
 1. **Discuss.** Open a page and comment on it. Everyone sees the comments and
    replies live. Resolve a thread you do not want sent.
-2. **Send to agent.** When the comments are agreed, an editor presses
-   **Send to agent** in the Agent section of the Comments panel. The agent
-   edits a throwaway copy of the site and answers each thread.
+2. **Send to polisher.** When the comments are agreed, an editor presses
+   **Send to polisher** in the Polisher section of the Comments panel. The
+   polisher, a coding agent, edits a throwaway copy of the site and answers
+   each thread.
 3. **Review the preview.** The change lands on a review branch, with a preview
    and a diff. Comment on the preview and send another round if needed.
 4. **Publish.** A human publishes the review onto the default branch, or
@@ -98,7 +99,7 @@ are secrets.
      --env-file pagepolish.env \
      -v pagepolish-data:/data \
      -p 127.0.0.1:8080:8080 \
-     ghcr.io/deltadrai/pagepolish:v0.2.0
+     ghcr.io/deltadrai/pagepolish:v0.2.1
    ```
 
 5. Point your reverse proxy at `127.0.0.1:8080`, then open

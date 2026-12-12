@@ -17,10 +17,11 @@
  * them on the server (to anyone who may view); it never loads a held
  * preview by itself.
  * Where it shows: for anyone who comments, inside Annotate's own interface —
- * an "Agent" section in the Comments panel (above its footer), an agent
+ * a "Polisher" section in the Comments panel (above its footer), a polisher
  * button in Annotate's toolbar whose badge counts the open threads (or says
- * that the agent works, or that warnings wait), and a dot on the collapsed
- * Review pill while the agent works. Annotate 1.6.0 has no extension API, so
+ * "!" while warnings wait) and which pulses while the polisher works, and
+ * the collapsed Review pill pulsing too. (The bot is called the polisher
+ * wherever people read about it; "agent" stays in the code and the API.) Annotate 1.6.0 has no extension API, so
  * this relies on its element ids (#__an_panel, #__an_foot, #__an_bar,
  * #__an_launch) and theme variables (--an-*); it re-attaches when Annotate
  * rebuilds its interface. Without Annotate (view only: a held preview's
@@ -38,39 +39,39 @@
   var STRINGS = {
     en: {
       openThreads: function (n) { return n === 1 ? '1 open thread' : n + ' open threads'; },
-      agent: 'Agent', agentTip: 'Agent  ·  open threads, rounds, publish', working: 'The agent is working',
-      send: 'Send to agent', publish: 'Publish', discard: 'Discard', preview: 'Preview', live: 'Live page',
+      agent: 'Polisher', agentTip: 'Polisher  ·  open threads, rounds, publish', working: 'The polisher is working',
+      send: 'Send to polisher', publish: 'Publish', discard: 'Discard', preview: 'Preview', live: 'Live page',
       changes: 'Changes', loading: 'Loading …', round: function (n) { return 'Round ' + n + ': '; },
       reviewBy: function (name) { return 'Review by ' + name + ': '; },
       backup: function (names) { return 'Backup: ' + names; },
       openAnyway: 'Open the preview anyway', withWarnings: ' (with warnings)',
       published: 'Published.', discarded: 'Discarded; the threads are open again.', failedRequest: 'The request failed.',
       phase: {
-        new: 'No round yet', queued: 'Queued …', running: 'The agent is revising the page …', ready: 'Preview ready',
+        new: 'No round yet', queued: 'Queued …', running: 'The polisher is revising the page …', ready: 'Preview ready',
         'no-changes': 'No change needed', failed: 'Failed – please send again',
-        rejected: 'Undone: the agent changed files it may not change', publishing: 'Publishing …', accepted: 'Published', discarded: 'Discarded',
+        rejected: 'Undone: the polisher changed files it may not change', publishing: 'Publishing …', accepted: 'Published', discarded: 'Discarded',
       },
       job: {
-        queued: 'Queued …', running: 'The agent is editing the page …', done: 'Done', refused: 'Refused',
+        queued: 'Queued …', running: 'The polisher is editing the page …', done: 'Done', refused: 'Refused',
         conflict: 'Not written: the page changed meanwhile', failed: 'Failed',
       },
     },
     de: {
       openThreads: function (n) { return n === 1 ? '1 offene Diskussion' : n + ' offene Diskussionen'; },
-      agent: 'KI-Agent', agentTip: 'KI-Agent  ·  offene Diskussionen, Runden, Veröffentlichen', working: 'Der Agent arbeitet',
-      send: 'An Agent senden', publish: 'Veröffentlichen', discard: 'Verwerfen', preview: 'Vorschau', live: 'Live-Seite',
+      agent: 'Polisher', agentTip: 'Polisher  ·  offene Diskussionen, Runden, Veröffentlichen', working: 'Der Polisher arbeitet',
+      send: 'An den Polisher senden', publish: 'Veröffentlichen', discard: 'Verwerfen', preview: 'Vorschau', live: 'Live-Seite',
       changes: 'Änderungen', loading: 'Wird geladen …', round: function (n) { return 'Runde ' + n + ': '; },
       reviewBy: function (name) { return 'Review von ' + name + ': '; },
       backup: function (names) { return 'Sicherung: ' + names; },
       openAnyway: 'Vorschau trotzdem öffnen', withWarnings: ' (mit Warnungen)',
       published: 'Veröffentlicht.', discarded: 'Verworfen; die Diskussionen sind wieder offen.', failedRequest: 'Die Anfrage ist fehlgeschlagen.',
       phase: {
-        new: 'Noch keine Runde', queued: 'In der Warteschlange …', running: 'KI überarbeitet die Seite …', ready: 'Vorschau bereit',
+        new: 'Noch keine Runde', queued: 'In der Warteschlange …', running: 'Der Polisher überarbeitet die Seite …', ready: 'Vorschau bereit',
         'no-changes': 'Keine Änderung nötig', failed: 'Fehlgeschlagen – Feedback bitte erneut senden',
-        rejected: 'Verworfen: KI hat unerlaubte Dateien geändert', publishing: 'Wird veröffentlicht …', accepted: 'Veröffentlicht', discarded: 'Verworfen',
+        rejected: 'Verworfen: der Polisher hat unerlaubte Dateien geändert', publishing: 'Wird veröffentlicht …', accepted: 'Veröffentlicht', discarded: 'Verworfen',
       },
       job: {
-        queued: 'In der Warteschlange …', running: 'KI überarbeitet die Seite …', done: 'Erledigt', refused: 'Abgelehnt',
+        queued: 'In der Warteschlange …', running: 'Der Polisher überarbeitet die Seite …', done: 'Erledigt', refused: 'Abgelehnt',
         conflict: 'Nicht geschrieben: die Seite wurde inzwischen geändert', failed: 'Fehlgeschlagen',
       },
     },
@@ -321,13 +322,17 @@
   var AGENT_ICON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
     '<path d="M11 3.5l1.9 4.9 4.9 1.9-4.9 1.9L11 17.1l-1.9-4.9-4.9-1.9 4.9-1.9z"/><path d="M18.5 14.5l.9 2.1 2.1.9-2.1.9-.9 2.1-.9-2.1-2.1-.9 2.1-.9z"/></svg>';
   // Light-DOM styles for what goes into Annotate's toolbar and Review pill.
-  var LIGHT_CSS = '#__an_bar [data-pp="agent"] .an-count[data-pp-state="busy"]{background:var(--an-ok,#10b981);animation:__pp_pulse 1.2s ease-in-out infinite}' +
+  // Light-DOM styles for what goes into Annotate's toolbar and Review pill.
+  // Working is shown by the polisher button (or, collapsed, the Review pill)
+  // pulsing; the badge only counts open threads or says "!" for warnings.
+  var LIGHT_CSS = '#__an_bar [data-pp="agent"][data-pp-state="busy"],#__an_launch[data-pp-busy]{animation:__pp_pulse 1.6s ease-in-out infinite}' +
+    '#__an_bar [data-pp="agent"][data-pp-state="busy"]{color:var(--an-ok,#10b981)}' +
     '#__an_bar [data-pp="agent"] .an-count[data-pp-state="warn"]{background:#d97706}' +
     '#__an_launch [data-pp="dot"]{position:absolute;top:-3px;right:-3px;width:12px;height:12px;border-radius:50%;' +
-    'border:2px solid var(--an-surface,#fff);background:var(--an-ok,#10b981);animation:__pp_pulse 1.2s ease-in-out infinite;pointer-events:none}' +
-    '#__an_launch [data-pp="dot"][data-pp-state="warn"]{background:#d97706;animation:none}' +
-    '@keyframes __pp_pulse{50%{opacity:.35}}' +
-    '@media (prefers-reduced-motion:reduce){#__an_bar [data-pp="agent"] .an-count,#__an_launch [data-pp="dot"]{animation:none}}';
+    'border:2px solid var(--an-surface,#fff);background:#d97706;pointer-events:none}' +
+    '@keyframes __pp_pulse{0%,100%{box-shadow:0 0 0 0 rgba(16,185,129,.55)}50%{box-shadow:0 0 0 7px rgba(16,185,129,0)}}' +
+    '@media (prefers-reduced-motion:reduce){#__an_bar [data-pp="agent"][data-pp-state="busy"],#__an_launch[data-pp-busy]{animation:none;' +
+    'outline:2px solid var(--an-ok,#10b981);outline-offset:2px}}';
 
   function shadowHost(id, css) {
     var node = document.createElement('div');
@@ -483,26 +488,30 @@
     return annotateUi === 'failed' ? 'float' : 'wait';
   }
 
-  // The toolbar button's badge and the Review pill's dot.
+  // The toolbar button (pulsing while the polisher works, its badge counting
+  // the open threads or saying "!" for unread warnings) and the Review pill
+  // (pulsing while the polisher works, a dot for unread warnings).
   function renderMarks(show) {
+    var working = show && busy();
+    var warn = show && heldHere();
     if (agentButton) {
       agentButton.style.display = show ? '' : 'none';
       var badge = agentButton.querySelector('.an-count');
-      var state = '', text = '';
-      if (show && heldHere()) { state = 'warn'; text = '!'; }
-      else if (show && busy()) { state = 'busy'; text = '…'; }
-      else if (show && editing() && me.context.openThreads > 0) text = String(me.context.openThreads);
+      var text = warn ? '!' : show && editing() && me.context.openThreads > 0 ? String(me.context.openThreads) : '';
       badge.textContent = text;
       badge.style.display = text ? '' : 'none';
-      if (state) badge.setAttribute('data-pp-state', state);
+      if (warn) badge.setAttribute('data-pp-state', 'warn');
       else badge.removeAttribute('data-pp-state');
-      agentButton.setAttribute('aria-label', t.agent + (busy() ? ' · ' + t.working : editing() ? ' · ' + t.openThreads(me.context.openThreads) : ''));
+      if (working) agentButton.setAttribute('data-pp-state', 'busy');
+      else agentButton.removeAttribute('data-pp-state');
+      agentButton.setAttribute('aria-label', t.agent + (working ? ' · ' + t.working : editing() ? ' · ' + t.openThreads(me.context.openThreads) : ''));
+      agentButton.setAttribute('aria-busy', working ? 'true' : 'false');
     }
     if (launchDot) {
-      var dot = show && (heldHere() ? 'warn' : busy() ? 'busy' : '');
-      launchDot.hidden = !dot;
-      launchDot.setAttribute('data-pp-state', dot || '');
-      launchDot.title = dot === 'busy' ? t.working : '';
+      launchDot.hidden = !warn;
+      var launch = launchDot.parentNode;
+      if (working) { launch.setAttribute('data-pp-busy', ''); launch.title = t.working; }
+      else if (launch.hasAttribute('data-pp-busy')) { launch.removeAttribute('data-pp-busy'); launch.removeAttribute('title'); }
     }
   }
 

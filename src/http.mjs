@@ -393,7 +393,7 @@ export function createHandler(ctx) {
   function held(req, res, review, pending, rest) {
     const items = pending.flatMap((r) => r.warnings.map((w) => `<li>Round ${r.n}: ${escapeHtml(w)}</li>`)).join('');
     const live = `/${[review.site, ...rest].map(encodeURIComponent).join('/')}`;
-    const body = '<p>The agent\'s changes in this review carry warnings. A preview runs in your browser with your rights, '
+    const body = '<p>The polisher\'s changes in this review carry warnings. A preview runs in your browser with your rights, '
       + 'so it is only opened when you choose to: read the warnings, then use <strong>Open the preview anyway</strong> in the pagepolish bar.</p>'
       + `<ul class="warnings">${items}</ul>`
       + `<p><a href="${escapeHtml(live)}">Live page</a></p>`;

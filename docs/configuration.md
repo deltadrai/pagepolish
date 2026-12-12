@@ -60,7 +60,7 @@ in force. At start the server needs a valid file.
 | `[agent]` `time_limit` | `900` | seconds per round (then cancel, then kill) |
 | `[review]` `command` | the `[agent]` command | the reviewer agent |
 | `[review]` `policy` | empty | your own text for the reviewer, at most 4000 characters |
-| `[review]` `folder` | `"refuse"` | `"refuse"`: a refusal stops the folder edit; `"warn"`: the edit is written anyway and the Agent section warns; `"off"`: the reviewer is not asked |
+| `[review]` `folder` | `"refuse"` | `"refuse"`: a refusal stops the folder edit; `"warn"`: the edit is written anyway and the Polisher section warns; `"off"`: the reviewer is not asked |
 | `[review]` `time_limit` | `300` | seconds for the reviewer |
 
 ## The data volume
