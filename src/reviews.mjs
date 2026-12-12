@@ -167,7 +167,7 @@ export class Reviews {
   acknowledge(user, id, round) {
     const review = this.#visible(user, id);
     if (review.status !== 'open') throw new ReviewError(409, `This review is ${review.status}`);
-    if (review.running) throw new ReviewError(409, 'The agent is still working on this review');
+    if (review.running) throw new ReviewError(409, 'The polisher is still working on this review');
     const newest = review.rounds.filter((r) => r.warnings.length).at(-1);
     if (!newest || round !== newest.n) throw new ReviewError(409, 'These are not the newest warnings of this review; please look again');
     review.acks = { ...review.acks, [user.id]: newest.n };
@@ -190,7 +190,7 @@ export class Reviews {
   #mustBeIdle(review) {
     if (review.status !== 'open') throw new ReviewError(409, `This review is ${review.status}`);
     if (review.publishing) throw new ReviewError(409, 'This review is being published');
-    if (review.running) throw new ReviewError(409, 'The agent is still working on this review');
+    if (review.running) throw new ReviewError(409, 'The polisher is still working on this review');
   }
 
   // ---- sending ----
@@ -300,7 +300,7 @@ export class Reviews {
     review.queued = false;
     this.#save(review);
     try {
-      if (!this.agent.ready) return await abandon('failed', this.agent.reason ?? 'the agent is not available');
+      if (!this.agent.ready) return await abandon('failed', this.agent.reason ?? 'the polisher is not available');
       const site = this.sites.get(review.site);
       if (!site?.dir) throw new Error(`the site ${review.site} is not available`);
       dir = await this.#ensureWorktree(site, review);
@@ -324,14 +324,14 @@ export class Reviews {
       if (result.sessionId) review.sessionId = result.sessionId;
       round.summary = clip(result.text.trim(), SUMMARY_MAX);
       if (result.error || result.stopReason !== 'end_turn') {
-        return await abandon('failed', result.error ?? `the agent stopped early (${result.stopReason})`);
+        return await abandon('failed', result.error ?? `the polisher stopped early (${result.stopReason})`);
       }
 
       const diff = await diffWorkdir(work, prepared.snapshot, folder);
-      if (diff.limit) return await abandon('rejected', `The agent changed too much (${diff.limit}); the round was undone.`);
+      if (diff.limit) return await abandon('rejected', `The polisher changed too much (${diff.limit}); the round was undone.`);
       const refused = [...diff.dotfiles, ...diff.special];
       if (refused.length) {
-        return await abandon('rejected', `The agent changed files it may not change (${listed(refused)}); the round was undone.`);
+        return await abandon('rejected', `The polisher changed files it may not change (${listed(refused)}); the round was undone.`);
       }
       const after = new Map();
       for (const rel of [...diff.modified, ...diff.added]) after.set(rel, await readRegular(path.join(work, rel), CHANGED_FILE_MAX));

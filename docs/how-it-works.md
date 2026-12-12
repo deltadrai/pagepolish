@@ -5,7 +5,7 @@
 │  Anna: "Make the price table wider."                                    │
 │  Ben:  "+1, and the footer date is wrong."                              │
 ├─────────────────────────────────────────────────────────────────────────┤
-│  Comments panel ▸ Agent:  2 open threads · [Send to agent]              │
+│  Comments panel ▸ Polisher:  2 open threads · [Send to polisher]        │
 └─────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -27,14 +27,15 @@ Every HTML page the server serves gets Annotate (a pinned, vendored copy of
 comments on the page. Colleagues see new comments and replies within a few
 seconds. Resolve a thread you do not want sent.
 
-The agent's controls are part of Annotate's interface. Its Comments panel has
-an **Agent** section under the threads: the open threads, **Send to agent**,
-and on a preview the round's status, summary, warnings, diff, **Publish** and
-**Discard**. Annotate's toolbar has an agent button (a sparkle). Its badge
-counts the open threads, pulses while the agent works and shows `!` while a
-preview waits for its warnings to be read; it opens the panel. While the
-agent works, the collapsed **Review** pill carries a dot. Only `edit` users
-see any of it. Someone without the `comment` role, who has no Annotate, gets
+In the interface, the coding agent is called the **polisher**. Its controls
+are part of Annotate's interface. The Comments panel has a **Polisher**
+section under the threads: the open threads, **Send to polisher**, and on a
+preview the round's status, summary, warnings, diff, **Publish** and
+**Discard**. Annotate's toolbar has a polisher button (a sparkle) that opens
+the panel. Its badge counts the open threads, or shows `!` while a preview
+waits for its warnings to be read. While the polisher works, the button
+pulses, and so does the collapsed **Review** pill. Only `edit` users see any
+of it. Someone without the `comment` role, who has no Annotate, gets
 the same content in a small floating card (on a held preview: its warnings
 and **Open the preview anyway**).
 
@@ -52,15 +53,15 @@ the background, about once a minute and on shutdown.
 
 ## Git sites
 
-1. **Send.** On a live page, an `edit` user presses **Send to agent**. All
+1. **Send.** On a live page, an `edit` user presses **Send to polisher**. All
    open threads of that site (all its pages) go to the agent. A review starts
    on a new branch, `review/<id>`.
 2. **Round.** The agent edits a throwaway copy of the site folder. The server
    commits the allowed changes, pushes `review/<id>` to the site's remote and
    takes you to the preview, `/_pagepolish/preview/<id>/<page>`. The agent's
    answer to each thread is posted as a reply.
-3. **More rounds.** Comment on the preview and press **Send to agent** again.
-4. **Preview.** The Agent section shows the round's status, the changes (diff) and the
+3. **More rounds.** Comment on the preview and press **Send to polisher** again.
+4. **Preview.** The Polisher section shows the round's status, the changes (diff) and the
    history. A round that adds scripts, frames or event handlers, or that the
    reviewer refuses (see the [Security model](security.md)), carries a
    warning. A warning does not stop you; publishing is your decision.
@@ -81,7 +82,7 @@ Files in the WebDAV folder are served at `/` (`/offer.html`,
 `/team-x/plan.html`). A git site with the same name hides a folder of that
 name.
 
-1. **Send to agent** on a folder page takes that page's open threads.
+1. **Send to polisher** on a folder page takes that page's open threads.
 2. The server copies the page and the files it uses (relative `src`, `href`
    and CSS `url()` in the same folder or below, if they are `.css`, `.js`,
    `.svg` or `.txt`) into a throwaway copy. Other pages it links to are not

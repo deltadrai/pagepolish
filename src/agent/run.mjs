@@ -266,7 +266,7 @@ export async function runAgent({ agent, workdir, prompt, sessionId = null, runDi
         ...(gid !== null && { gid }),
       });
     } catch (err) {
-      result.error = `cannot start the agent: ${err.message}`;
+      result.error = `cannot start the polisher: ${err.message}`;
       return;
     }
     started = true;
@@ -408,7 +408,7 @@ export async function runAgent({ agent, workdir, prompt, sessionId = null, runDi
 function exitMessage({ code, signal }, stderrTail) {
   const how = code !== null ? `code ${code}` : `signal ${signal}`;
   const last = stderrTail.split('\n').map((l) => l.trim()).filter(Boolean).pop();
-  return `the agent exited with ${how} before the round finished${last ? `: ${last.slice(0, 300)}` : ''}`;
+  return `the polisher exited with ${how} before the round finished${last ? `: ${last.slice(0, 300)}` : ''}`;
 }
 
 const output = (cmd, args) => new Promise((resolve) => {

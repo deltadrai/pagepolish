@@ -131,7 +131,7 @@ docker run -d --name pagepolish --restart unless-stopped \
   --env-file pagepolish.env \
   -v pagepolish-data:/data \
   -p 127.0.0.1:8080:8080 \
-  ghcr.io/deltadrai/pagepolish:v0.2.0
+  ghcr.io/deltadrai/pagepolish:v0.2.1
 ```
 
 The same with Podman:
@@ -141,7 +141,7 @@ podman run -d --name pagepolish --restart unless-stopped \
   --env-file pagepolish.env \
   -v pagepolish-data:/data \
   -p 127.0.0.1:8080:8080 \
-  ghcr.io/deltadrai/pagepolish:v0.2.0
+  ghcr.io/deltadrai/pagepolish:v0.2.1
 ```
 
 Notes:
