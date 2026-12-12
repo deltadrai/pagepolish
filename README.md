@@ -99,7 +99,7 @@ are secrets.
      --env-file pagepolish.env \
      -v pagepolish-data:/data \
      -p 127.0.0.1:8080:8080 \
-     ghcr.io/deltadrai/pagepolish:v0.2.4
+     ghcr.io/deltadrai/pagepolish:v0.3.0
    ```
 
 5. Point your reverse proxy at `127.0.0.1:8080`, then open
