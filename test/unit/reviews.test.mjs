@@ -408,8 +408,8 @@ async function signIn(app, sub, groups) {
   return { b, token };
 }
 
-function call(app, who, method, url, { origin = app.env.origin, token = who.token, body } = {}) {
-  const headers = { cookie: who.b.cookie() };
+function call(app, who, method, url, { origin = app.env.origin, token = who.token, body, headers: extra = {} } = {}) {
+  const headers = { ...extra, cookie: who.b.cookie() };
   if (method !== 'GET') headers.Origin = origin;
   if (token) headers.Authorization = `Bearer ${token}`;
   if (body !== undefined) headers['Content-Type'] = 'application/json';
@@ -489,7 +489,7 @@ test('HTTP: send, review, diff, preview, api/me, Annotate scope, publish', async
 // files are not served at all. Nothing in a URL acknowledges.
 test('HTTP: a preview with unacknowledged warnings is held', async (t) => {
   const risky = ORIGINAL.replace('</main>', '<script>alert(1)</script></main>');
-  let answer = { verdict: 'refuse', reason: 'adds <b>a script</b>', error: null };
+  let answer = { verdict: 'refuse', reason: 'adds <b>a script</b>', error: null, notes: 'The page gains <script>alert(1)</script>.' };
   const reviewer = { review: async () => answer };
   const { app, reviews, fake } = await setup(t, { reviewer, steps: [{ local: [SHEET, risky] }, { local: ['evil.svg', '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(2)</script></svg>'] }, say('## t1\nx\n## t2\ny')] });
   const lead = await signIn(app, 'anna', ['pages', 'leads']);
@@ -504,8 +504,9 @@ test('HTTP: a preview with unacknowledged warnings is held', async (t) => {
     assert.equal(res.status, 200);
     assert.equal(res.headers.get('cache-control'), 'no-store');
     const html = await res.text();
-    assert.doesNotMatch(html, /alert\(1\)/, "none of the agent's page");
-    assert.match(html, /Open the preview anyway/);
+    assert.doesNotMatch(html, /<script>alert|<svg xmlns/i, "none of the agent's code, only text about it");
+    assert.match(html, /<div class="pp-banner" role="alert">.*<h1>Preview held<\/h1>/);
+    assert.match(html, /<button type="button" class="pp-btn pp-risk" data-pp-action="ack" disabled>Open the preview anyway<\/button>/);
     assert.match(html, /<script src="\/_pagepolish\/bar\.js" defer><\/script>/, 'with the bar, which acknowledges');
     return html;
   }
@@ -519,8 +520,24 @@ test('HTTP: a preview with unacknowledged warnings is held', async (t) => {
   };
 
   const first = await held(await page(lead));
-  assert.match(first, /<li>Round 1: adds or changes scripts, frames or event handlers in /);
-  assert.match(first, /<li>Round 1: reviewer: adds &#60;b&#62;a script&#60;\/b&#62;<\/li>/, 'the warnings, escaped');
+  // Top to bottom: the banner, what came in where, what the polisher and the reviewer said, the choices.
+  const order = ['pp-banner', 'What was introduced', 'What the polisher said', 'Why the reviewer objected', 'data-pp-action="discard"', 'data-pp-action="ack"'];
+  assert.deepEqual(order.map((s) => first.indexOf(s)), order.map((s) => first.indexOf(s)).toSorted((a, b) => a - b), 'in this order');
+  assert.ok(order.every((s) => first.includes(s)), 'all of it');
+  const line = ORIGINAL.slice(0, ORIGINAL.indexOf('</main>')).split('\n').length;
+  assert.match(first, new RegExp(`<span class="pp-chip">Script</span><span class="pp-loc">${SHEET}:${line}</span></div><code class="pp-excerpt">&#60;script&#62;alert\\(1\\)&#60;/script&#62;</code>`), 'the script, where it is, escaped');
+  assert.match(first, /<span class="pp-chip">Script<\/span><span class="pp-loc">evil\.svg:1<\/span>/, 'also in the new file');
+  assert.doesNotMatch(first, /adds or changes scripts, frames or event handlers/, "the findings stand for the floor's warnings");
+  assert.match(first, /<strong>adds &#60;b&#62;a script&#60;\/b&#62;<\/strong>/, "the reviewer's reason, escaped");
+  assert.match(first, /<div class="pp-text">The page gains &#60;script&#62;alert\(1\)&#60;\/script&#62;\.<\/div>/, "and its reasoning");
+  assert.match(first, /<div class="pp-text summary">## t1\nx\n## t2\ny<\/div>/, "the polisher's answer");
+  assert.match(first, /data-review="[0-9a-f]{10}" data-round="1"/);
+  const stored = reviews.get(id).rounds[0];
+  assert.deepEqual(stored.findings.map((f) => [f.kind, f.file]), [['script', SHEET], ['script', 'evil.svg']]);
+  assert.equal(stored.reviewer.notes, answer.notes);
+  assert.equal((await meOf(lead)).rounds[0].findings, undefined, 'not in api/me');
+  const german = await (await call(app, lead, 'GET', `/_pagepolish/preview/${id}${SHEET_URL}`, { headers: { 'Accept-Language': 'de-DE,de;q=0.9' } })).text();
+  assert.match(german, /<h1>Vorschau angehalten<\/h1>.*>Skript</);
   await held(await page(lead, '/'));
   // A page the agent wrote cannot stage its own acknowledgement in a URL.
   for (const query of ['?ack=1', '?ack=999999', '?acknowledged=1&ack=1', '?held=0']) await held(await page(lead, `${SHEET_URL}${query}`));
@@ -545,14 +562,14 @@ test('HTTP: a preview with unacknowledged warnings is held', async (t) => {
   assert.equal((await page(lead)).headers.get('content-security-policy'), null, 'pages keep their scripts and the bar');
 
   // Another user's acknowledgement is not mine; view is enough to acknowledge.
-  await held(await page(viewer));
+  assert.doesNotMatch(await held(await page(viewer)), /data-pp-action="discard"/, 'discarding is for editors');
   await blocked(await page(viewer, '/img/logo.svg'));
   assert.equal((await meOf(viewer)).held, true);
   assert.equal((await ack(viewer, { round: 1 })).status, 200);
   assert.match(await content(await page(viewer)), /alert\(1\)/);
 
   // Round 2 has no warnings of its own: what was acknowledged stays so.
-  answer = { verdict: 'allow', reason: '', error: null };
+  answer = { verdict: 'allow', reason: '', error: null, notes: 'Fine.' };
   thread(app, id, 'p1', 'Bitte auch Drittens korrigieren.');
   const second = risky.replace('Drittens', 'Zweitens');
   fake.setScript([{ local: [SHEET, second] }, say('## p1\nok')]);
@@ -567,8 +584,10 @@ test('HTTP: a preview with unacknowledged warnings is held', async (t) => {
   reviews.sendReview(anna, id);
   assert.deepEqual((await roundDone(reviews, id)).rounds[2].warnings, ['reviewer: adds a form']);
   const third = await held(await page(lead));
-  assert.doesNotMatch(third, /<li>Round 1/, 'only the warnings not acknowledged');
-  assert.match(third, /<li>Round 3: reviewer: adds a form<\/li>/);
+  assert.doesNotMatch(third, /alert\(1\)|class="pp-chip">Script/, 'only the warnings not acknowledged');
+  assert.match(third, /<span class="pp-chip pp-connect">Form<\/span>.*<code>https:\/\/x\.example\/<\/code>/, 'the form and where it sends');
+  assert.match(third, /<strong>adds a form<\/strong>/);
+  assert.match(third, /data-round="3"/);
   await held(await page(viewer));
   assert.equal((await ack(lead, { round: 1 })).status, 409, 'an old round does not acknowledge a newer one');
   assert.equal((await ack(lead, { round: 3 })).status, 200);
@@ -596,7 +615,7 @@ test('HTTP: a warned round is held while it is being committed', async (t) => {
     const res = await call(app, lead, 'GET', `/_pagepolish/preview/${id}${SHEET_URL}`);
     assert.equal(res.status, 200);
     const html = await res.text();
-    assert.doesNotMatch(html, /alert\(1\)/);
+    assert.doesNotMatch(html, /<script>alert/);
     assert.match(html, /Preview held/);
   } finally {
     fs.writeFileSync(path.join(gate, 'go'), '');

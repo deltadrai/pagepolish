@@ -43,8 +43,15 @@ the panel. Its badge counts the open threads, or shows `!` while a preview
 waits for its warnings to be read. While the polisher works, the button
 pulses, and so does the collapsed **Review** pill. Only `edit` users see any
 of it. Someone without the `comment` role, who has no Annotate, gets
-the same content in a small floating card (on a held preview: its warnings
-and **Open the preview anyway**).
+the same content in a small floating card.
+
+A preview whose round has warnings is held: in its place you see a page
+that says what the round brought in and where (for example a `<script>`
+from a new host in `index.html`, line 12), what the polisher answered and
+why the reviewer objected, with **Discard the review** and **Open the
+preview anyway** at the end. The site list, sign-in problems and error
+pages use the same look as Annotate, in English or German after the
+browser's language.
 
 Comments are stored in the state repository as
 `comments/<scope>/<page>.json`. The scope says where a discussion lives:

@@ -154,7 +154,7 @@ const CHANGE = [{ path: 'index.html', before: '<p>a</p>', after: '<p>a</p><img s
 
 test('makeChangeReviewer: the agent allows', async () => {
   const { review, events, data } = setup({ steps: [{ say: 'Only text.\nVERDICT: allow' }] });
-  assert.deepEqual(await review(CHANGE), { verdict: 'allow', reason: '', error: null });
+  assert.deepEqual(await review(CHANGE), { verdict: 'allow', reason: '', error: null, notes: 'Only text.' }, 'with its reasoning, without the verdict');
   const log = events();
   assert.equal(log.filter((e) => e.event === 'session/new').length, 1);
   assert.equal(log.some((e) => e.event === 'session/load'), false);
@@ -191,7 +191,7 @@ test('makeChangeReviewer: no template for the reviewer\'s home → refuse with a
 
 test('makeChangeReviewer: the agent refuses, with its reason', async () => {
   const { review } = setup({ steps: [{ say: 'A pixel.\nVERDICT: refuse — adds a tracker' }] });
-  assert.deepEqual(await review(CHANGE), { verdict: 'refuse', reason: 'adds a tracker', error: null });
+  assert.deepEqual(await review(CHANGE), { verdict: 'refuse', reason: 'adds a tracker', error: null, notes: 'A pixel.' });
 });
 
 test('makeChangeReviewer: tool-less, permission requests are rejected and the verdict still read', async () => {
@@ -202,7 +202,7 @@ test('makeChangeReviewer: tool-less, permission requests are rejected and the ve
     { say: '\nVERDICT: allow' },
   ] });
   const result = await review(CHANGE);
-  assert.deepEqual(result, { verdict: 'allow', reason: '', error: null });
+  assert.deepEqual(result, { verdict: 'allow', reason: '', error: null, notes: 'probe file:index.html: error ENOENT' });
   const log = events();
   assert.deepEqual(log.filter((e) => e.event === 'permission').map((e) => e.outcome.optionId), ['reject', 'reject']);
   assert.equal(log.find((e) => e.event === 'probe').result, 'error ENOENT', 'the workdir holds no site file');
@@ -212,6 +212,7 @@ test('makeChangeReviewer: no clear answer or a stop other than end_turn refuses 
   const unclear = await setup({ steps: [{ say: 'Looks fine to me.' }] }).review(CHANGE);
   assert.equal(unclear.verdict, 'refuse');
   assert.equal(unclear.reason, 'the reviewer gave no clear verdict');
+  assert.equal(unclear.notes, 'Looks fine to me.', 'an answer without a verdict is all reasoning');
   assert.ok(unclear.error);
 
   const died = await setup({ steps: [{ say: 'VERDICT: allow' }, { exit: 3 }] }).review(CHANGE);
@@ -240,7 +241,7 @@ test('makeChangeReviewer: a change too large is refused without an agent', async
 
 test('makeChangeReviewer uses review.command when set, else agent.command', async () => {
   const own = setup({ steps: [{ say: 'VERDICT: allow' }], agentCommand: ['/nonexistent/pagepolish-agent'], review: { command: [process.execPath, FAKE] } });
-  assert.deepEqual(await own.review(CHANGE), { verdict: 'allow', reason: '', error: null });
+  assert.deepEqual(await own.review(CHANGE), { verdict: 'allow', reason: '', error: null, notes: '' });
   const fallback = setup({ steps: [{ say: 'VERDICT: allow' }], agentCommand: ['/nonexistent/pagepolish-agent'] });
   const result = await fallback.review(CHANGE);
   assert.equal(result.verdict, 'refuse');

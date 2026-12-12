@@ -4,7 +4,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
-import { applyChanges, diffWorkdir, isRisky, newWorkdirName, prepareWorkdir, readRegular } from '../../src/workdir.mjs';
+import { applyChanges, diffWorkdir, isRisky, newWorkdirName, prepareWorkdir, readRegular, riskyFindings } from '../../src/workdir.mjs';
 import { readTree, tmpDir } from '../helpers.mjs';
 
 const sha1 = (text) => crypto.createHash('sha1').update(text).digest('hex');
@@ -297,4 +297,57 @@ test('isRisky stays fast on large input', () => {
   const started = Date.now();
   for (const text of ['a b'.repeat(M / 3), '<a onx=1 '.repeat(M / 9), '&#106;'.repeat(M / 6), '<script'.repeat(M / 7)]) isRisky('a.html', '', text);
   assert.ok(Date.now() - started < 3000, `took ${Date.now() - started} ms`);
+});
+
+// ---- where risky edits are: what a held preview shows ----
+
+const found = (before, after, file = 'a.html') => riskyFindings(file, before, after).map(({ kind, line, target }) => [kind, line, target]);
+
+test('riskyFindings: what a change brings in, by kind, line and URL', () => {
+  const before = '<html>\n<body>\n<p>a</p>\n<img src="https://ok.example/x.png">\n<script>init()</script>\n</body></html>';
+  const after = before.replace('<p>a</p>', '<p>a</p>\n<script src="https://evil.example/x.js"></script><div onclick="go()">x</div>\n'
+    + '<iframe src="//frames.example/f"></iframe><a href="javascript:alert(1)">x</a>\n'
+    + '<img src="https://ok.example/y.png"><img src="https://new.example/t.gif"><img src="https://new.example/u.gif">\n'
+    + '<form action="https://post.example/"></form><meta http-equiv="refresh" content="0; url=https://go.example/">'
+    + '<meta property="og:image" content="https://og.example/i.png"><object data="x.swf"></object>');
+  assert.deepEqual(found(before, after), [
+    ['script', 4, 'https://evil.example/x.js'],
+    ['handler', 4, null],
+    ['frame', 5, '//frames.example/f'],
+    ['javascript-url', 5, 'javascript:alert(1)'],
+    ['resource', 6, 'https://new.example/t.gif'], // a known host is none; a new one once
+    ['form', 7, 'https://post.example/'],
+    ['meta', 7, 'https://go.example/'],
+    ['object', 7, 'x.swf'],
+  ]);
+  const [script, handler] = riskyFindings('a.html', before, after);
+  assert.equal(script.file, 'a.html');
+  assert.equal(script.excerpt, '<script src="https://evil.example/x.js"></script>');
+  assert.equal(handler.excerpt, '<div onclick="go()">', 'an attribute is shown in its tag');
+});
+
+test('riskyFindings: only what is new or changed', () => {
+  const page = (script, text = 'a') => `<p onclick="x()">${text}</p>\n<script>${script}</script>\n<iframe src="f.html"></iframe>`;
+  assert.deepEqual(found(page('init()'), page('init()', 'b')), [], 'text only');
+  assert.deepEqual(found(page('init()'), page('steal()')), [['script', 2, null]], 'a changed inline script');
+  assert.deepEqual(found('<p>a</p>', '<p>b</p>'), []);
+  assert.deepEqual(found('<p>a</p>', '<p>a</p>'), []);
+  assert.deepEqual(found('<p>a</p>', null), [], 'a deleted file');
+  assert.deepEqual(found(null, '<p onload="x()">'), [['handler', 1, null]], 'a new file');
+  const long = riskyFindings('a.html', '', `<script>${'x'.repeat(500)}</script>`)[0].excerpt;
+  assert.equal(long.length, 161, 'excerpts are clipped');
+});
+
+test('riskyFindings: a script file, and what the floor caught but cannot be located', () => {
+  assert.deepEqual(riskyFindings('lib/app.js', 'a', 'b'), [{ kind: 'script-file', file: 'lib/app.js', line: null, target: null, excerpt: null }]);
+  assert.deepEqual(found('<p>a</p>', '<p>a</p>&#60;script>x()&#60;/script>'), [['unlocated', null, null]]);
+  assert.deepEqual(found('<p>a</p>', '<p>a</p><a href="java&#x73;cript:x">x</a>'), [['javascript-url', 1, 'java&#x73;cript:x']], 'decoded where it is found');
+  assert.deepEqual(found('<p>a</p>', '<p>a</p><a href="https://new.example/">x</a>'), [['resource', 1, 'https://new.example/']], 'no floor hit, no unlocated');
+});
+
+test('riskyFindings stays fast on large input', () => {
+  const M = 1 << 20;
+  const started = Date.now();
+  for (const text of ['<a href="https://x.example/" onclick=1>'.repeat(M / 40), '<script'.repeat(M / 7), '\n'.repeat(M)]) riskyFindings('a.html', '', text);
+  assert.ok(Date.now() - started < 5000, `took ${Date.now() - started} ms`);
 });

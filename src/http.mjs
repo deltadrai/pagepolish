@@ -22,10 +22,13 @@
 //                                 bar, no comments (the same login and view role)
 //   /<site>/<path>                the live site, with the bar injected
 //   any other path                the WebDAV folder, if one is configured
+// The pages the server renders itself (site list, held preview, sign-in
+// problems, and errors for a browser that loads a page) come from pages.mjs.
 import crypto from 'node:crypto';
 import path from 'node:path';
 import { handleAnnotate } from './annotate-api.mjs';
 import { FolderEditError } from './folder-edit.mjs';
+import { errorPage, heldPage, langOf, simplePage, sitesPage, stringsFor } from './pages.mjs';
 import { clearLoginCookie } from './oidc.mjs';
 import { ReviewError } from './reviews.mjs';
 import { BASE_HEADERS, isHtml, resolveFile, sendBuffer, sendFile } from './serve.mjs';
@@ -49,10 +52,23 @@ function send(res, status, body, headers = {}) {
 const text = (res, status, body) => send(res, status, body, { 'Content-Type': 'text/plain; charset=utf-8', ...NO_STORE });
 const json = (res, status, value) => send(res, status, JSON.stringify(value), { 'Content-Type': 'application/json; charset=utf-8', ...NO_STORE });
 const redirect = (res, status, location, headers = {}) => send(res, status, '', { Location: location, ...NO_STORE, ...headers });
-const html = (title, body) => `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeHtml(title)}</title></head><body><h1>${escapeHtml(title)}</h1>${body}</body></html>`;
-const page = (res, status, title, body, headers = {}) => send(res, status, html(title, body), { 'Content-Type': 'text/html; charset=utf-8', ...NO_STORE, ...headers });
+const page = (res, status, document, headers = {}) => send(res, status, document, { 'Content-Type': 'text/html; charset=utf-8', ...NO_STORE, ...headers });
 
-const escapeHtml = (s) => String(s).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+// The plain-text errors, by the message keys of pages.mjs.
+const PLAIN = {
+  badPath: 'Bad path', notFound: 'Not found', siteUnavailable: 'This site is temporarily unavailable.',
+  folderUnavailable: 'The folder is temporarily unavailable.', signInUnavailable: 'Sign-in is temporarily unavailable. Please try again in a moment.',
+  notSignedIn: 'Not signed in', crossOrigin: 'Cross-origin request refused', internal: 'Internal error',
+};
+// A browser loading a page (not the API, a script or a file it fetches) asks for HTML first.
+const wantsPage = (req) => /^\s*text\/html\b/i.test(req.headers.accept ?? '') && !rawPathname(req).startsWith(API);
+
+// An error: a styled page for a browser loading a page, plain text otherwise.
+// `message` is a key of pages.mjs's messages.
+function fail(req, res, status, message, headers = {}) {
+  if (wantsPage(req)) return page(res, status, errorPage({ status, message, lang: langOf(req) }), headers);
+  return send(res, status, PLAIN[message] ?? message, { 'Content-Type': 'text/plain; charset=utf-8', ...NO_STORE, ...headers });
+}
 
 // The signed-in user with the roles the current settings give them, or null.
 // The path as sent, up to the query. new URL().pathname would resolve ".." and
@@ -72,12 +88,12 @@ export function guard(req, res, ctx) {
   const user = identify(req, ctx);
   if (!user) {
     if (api) json(res, 401, { error: 'Not signed in' });
-    else text(res, 403, 'Not signed in');
+    else fail(req, res, 403, 'notSignedIn');
     return null;
   }
   if (req.headers.origin !== ctx.env.origin) {
     if (api) json(res, 403, { error: 'Cross-origin request refused' });
-    else text(res, 403, 'Cross-origin request refused');
+    else fail(req, res, 403, 'crossOrigin');
     return null;
   }
   if (api && !bearerMatches(req, user.token)) {
@@ -140,25 +156,25 @@ export function createHandler(ctx) {
     discovering ??= oidc.discover().then(() => { discovered = true; }).finally(() => { discovering = null; });
     await discovering;
   }
-  async function ensureOidc(res) {
+  async function ensureOidc(req, res) {
     try {
       await discover();
       return true;
     } catch (error) {
       log(`sign-in is unavailable: ${error.message}`);
-      text(res, 503, 'Sign-in is temporarily unavailable. Please try again in a moment.');
+      fail(req, res, 503, 'signInUnavailable');
       return false;
     }
   }
 
   async function login(req, res, url) {
-    if (!(await ensureOidc(res))) return;
+    if (!(await ensureOidc(req, res))) return;
     const { location, cookie } = oidc.startLogin(url.searchParams.get('next') ?? '/');
     redirect(res, 302, location, { 'Set-Cookie': cookie });
   }
 
   async function callback(req, res, url) {
-    if (!(await ensureOidc(res))) return;
+    if (!(await ensureOidc(req, res))) return;
     try {
       const { user, returnTo } = await oidc.finishLogin(url.searchParams, req.headers.cookie);
       // Only groups that matter for some role go into the cookie, which has to stay small.
@@ -170,8 +186,9 @@ export function createHandler(ctx) {
       redirect(res, 303, returnTo, { 'Set-Cookie': [session, clearLoginCookie(secure)] });
     } catch (error) {
       log(`sign-in failed: ${error.message}`);
-      page(res, 400, 'Sign-in failed', '<p>The sign-in could not be completed.</p><p><a href="/_pagepolish/login?next=/">Try again</a></p>',
-        { 'Set-Cookie': clearLoginCookie(secure) });
+      const t = stringsFor(langOf(req));
+      const body = `<p class="pp-muted">${t.signInFailedText}</p><div class="pp-actions"><a class="pp-btn pp-primary" href="/_pagepolish/login?next=/">${t.tryAgain}</a></div>`;
+      page(res, 400, simplePage({ title: t.signInFailed, body, lang: langOf(req) }), { 'Set-Cookie': clearLoginCookie(secure) });
     }
   }
 
@@ -180,28 +197,27 @@ export function createHandler(ctx) {
     redirect(res, 303, '/', { 'Set-Cookie': clearSessionCookie(secure) });
   }
 
-  function home(res) {
-    const items = sites.list().map((s) => `<li><a href="/${encodeURIComponent(s.name)}/">${escapeHtml(s.name)}</a></li>`).join('');
-    page(res, 200, 'Sites', items ? `<ul>${items}</ul>` : '<p>No sites are set up yet.</p>');
+  function home(req, res, user) {
+    page(res, 200, sitesPage({ sites: sites.list(), user, lang: langOf(req) }));
   }
 
   // `bar: false` serves the pages as they are (the plain route).
   async function site(req, res, url, pathname, [name, ...rest], { bar = true } = {}) {
     const state = sites.get(name);
     if (rest.length === 0) return redirect(res, 301, `${pathname}/${url.search}`);
-    if (!state.siteDir) return text(res, 503, 'This site is temporarily unavailable.');
+    if (!state.siteDir) return fail(req, res, 503, 'siteUnavailable');
 
     const isDir = rest[rest.length - 1] === '';
     const rel = (isDir ? [...rest.slice(0, -1), 'index.html'] : rest).join('/');
     const file = resolveFile(state.siteDir, rel);
     if (!file) {
       const dir = !isDir && resolveFile(state.siteDir, `${rel}/index.html`);
-      return dir ? redirect(res, 301, `${pathname}/${url.search}`) : text(res, 404, 'Not found');
+      return dir ? redirect(res, 301, `${pathname}/${url.search}`) : fail(req, res, 404, 'notFound');
     }
     try {
       await sendFile(req, res, file, { html: isHtml(file), bar });
     } catch (error) {
-      if (error.code === 'ENOENT') return text(res, 404, 'Not found');
+      if (error.code === 'ENOENT') return fail(req, res, 404, 'notFound');
       throw error;
     }
   }
@@ -221,9 +237,9 @@ export function createHandler(ctx) {
     } catch (error) {
       if (!(error instanceof WebDavError)) throw error; // the client has logged it
       if (pathname === '/') return false;
-      return text(res, 502, 'The folder is temporarily unavailable.');
+      return fail(req, res, 502, 'folderUnavailable');
     }
-    if (!file) return pathname === '/' ? false : text(res, 404, 'Not found');
+    if (!file) return pathname === '/' ? false : fail(req, res, 404, 'notFound');
     sendBuffer(req, res, file.body, { html: isHtml(rel), bar, type: file.type });
     return true;
   }
@@ -396,14 +412,10 @@ export function createHandler(ctx) {
   // acknowledges them (spec 9: the page would run with the user's rights).
   // Every way into a preview — the bar's reload, a link, the return from the
   // login — ends here or, for any other file, at a 409.
-  function held(req, res, review, pending, rest) {
-    const items = pending.flatMap((r) => r.warnings.map((w) => `<li>Round ${r.n}: ${escapeHtml(w)}</li>`)).join('');
+  function held(req, res, user, review, pending, rest) {
     const live = `/${[review.site, ...rest].map(encodeURIComponent).join('/')}`;
-    const body = '<p>The polisher\'s changes in this review carry warnings. A preview runs in your browser with your rights, '
-      + 'so it is only opened when you choose to: read the warnings, then use <strong>Open the preview anyway</strong> in the pagepolish bar.</p>'
-      + `<ul class="warnings">${items}</ul>`
-      + `<p><a href="${escapeHtml(live)}">Live page</a></p>`;
-    sendBuffer(req, res, Buffer.from(html('Preview held', body)), { html: true, cache: 'no-store' });
+    const document = heldPage({ review, pending, live, canDiscard: Boolean(user.roles.edit), lang: langOf(req) });
+    sendBuffer(req, res, Buffer.from(document), { html: true, cache: 'no-store' });
   }
 
   // /_pagepolish/preview/<id>/<path>: an open review's site folder as the
@@ -413,25 +425,25 @@ export function createHandler(ctx) {
   // closed review sends the browser to the live page.
   async function preview(req, res, url, pathname, user, [, , id, ...rest]) {
     const review = visibleReview(user, id);
-    if (!review) return text(res, 404, 'Not found');
+    if (!review) return fail(req, res, 404, 'notFound');
     if (rest.length === 0) return redirect(res, 301, `${pathname}/${url.search}`);
     if (review.status !== 'open') return redirect(res, 302, `/${[review.site, ...rest].map(encodeURIComponent).join('/')}`);
     const root = await ctx.reviews.previewDir(review);
-    if (!root) return text(res, 503, 'This site is temporarily unavailable.');
+    if (!root) return fail(req, res, 503, 'siteUnavailable');
     const isDir = rest[rest.length - 1] === '';
     const rel = (isDir ? [...rest.slice(0, -1), 'index.html'] : rest).join('/');
     const file = resolveFile(root, rel);
     if (!file) {
       const dir = !isDir && resolveFile(root, `${rel}/index.html`);
-      return dir ? redirect(res, 301, `${pathname}/${url.search}`) : text(res, 404, 'Not found');
+      return dir ? redirect(res, 301, `${pathname}/${url.search}`) : fail(req, res, 404, 'notFound');
     }
-    const page = isHtml(file);
+    const isPage = isHtml(file);
     const pending = ctx.reviews.unacknowledged(user, review);
-    if (pending.length) return page ? held(req, res, review, pending, rest) : text(res, 409, 'Held: this review has warnings to read first.');
+    if (pending.length) return isPage ? held(req, res, user, review, pending, rest) : text(res, 409, 'Held: this review has warnings to read first.');
     try {
-      await sendFile(req, res, file, { html: page, cache: 'no-store', headers: page ? {} : { 'Content-Security-Policy': 'sandbox' } });
+      await sendFile(req, res, file, { html: isPage, cache: 'no-store', headers: isPage ? {} : { 'Content-Security-Policy': 'sandbox' } });
     } catch (error) {
-      if (error.code === 'ENOENT') return text(res, 404, 'Not found');
+      if (error.code === 'ENOENT') return fail(req, res, 404, 'notFound');
       throw error;
     }
   }
@@ -443,23 +455,23 @@ export function createHandler(ctx) {
     if (sites.get(segments[0])) return site(req, res, url, pathname, segments, { bar: false });
     const webdav = segments[0] !== '_pagepolish' && ctx.webdav?.();
     if (webdav && await folder(req, res, url, pathname, segments, webdav, { bar: false }) !== false) return;
-    return text(res, 404, 'Not found');
+    return fail(req, res, 404, 'notFound');
   }
 
   // Everything below "/" that is not the app: a git site (whose name shadows a
   // folder of the same name), else the folder, else the site list or a 404.
   async function content(req, res, url, pathname, user) {
     const parsed = pathSegments(pathname);
-    if (parsed.status) return text(res, parsed.status, parsed.status === 400 ? 'Bad path' : 'Not found');
+    if (parsed.status) return fail(req, res, parsed.status, parsed.status === 400 ? 'badPath' : 'notFound');
     const { segments } = parsed;
     if (sites.get(segments[0])) return site(req, res, url, pathname, segments);
     if (segments[0] === '_pagepolish' && segments[1] === 'preview' && segments.length > 2) return preview(req, res, url, pathname, user, segments);
     if (segments[0] === '_pagepolish' && segments[1] === 'plain' && segments.length > 2) return plain(req, res, url, pathname, segments.slice(2));
-    if (segments[0] === '_pagepolish') return text(res, 404, 'Not found');
+    if (segments[0] === '_pagepolish') return fail(req, res, 404, 'notFound');
     const webdav = ctx.webdav?.();
     if (webdav && await folder(req, res, url, pathname, segments, webdav) !== false) return;
-    if (pathname === '/') return home(res);
-    return text(res, 404, 'Not found');
+    if (pathname === '/') return home(req, res, user);
+    return fail(req, res, 404, 'notFound');
   }
 
   return async function handle(req, res) {
@@ -496,7 +508,8 @@ export function createHandler(ctx) {
       if (!user.roles.view) {
         if (pathname.startsWith(API)) return json(res, 403, { error: 'No access' });
         if (script) return text(res, 403, 'No access');
-        return page(res, 403, 'No access', '<p>Your account is not allowed to view these sites.</p>');
+        const t = stringsFor(langOf(req));
+        return page(res, 403, simplePage({ title: t.noAccess, body: `<p class="pp-muted">${t.noAccessText}</p>`, lang: langOf(req) }));
       }
       if (script) return await sendFile(req, res, script, { html: false });
       if (pathname === `${API}me`) return me(res, user, url);
@@ -509,7 +522,7 @@ export function createHandler(ctx) {
       return await content(req, res, url, pathname, user);
     } catch (error) {
       log(`${method} ${pathname} failed: ${error.stack ?? error}`);
-      if (!res.headersSent) text(res, 500, 'Internal error');
+      if (!res.headersSent) fail(req, res, 500, 'internal');
       else res.destroy();
     }
   };
