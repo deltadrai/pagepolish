@@ -11,7 +11,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { buildPrompt, parseReplies } from './agent/prompt.mjs';
-import { askReviewer, riskyPaths, textChanges } from './agent/review.mjs';
+import { askReviewer, locateRisks, riskyPaths, textChanges } from './agent/review.mjs';
 import * as G from './git.mjs';
 import { applyChanges, CHANGED_FILE_MAX, diffWorkdir, newWorkdirName, readRegular } from './workdir.mjs';
 
@@ -107,7 +107,8 @@ export class Reviews {
       createdAt: review.createdAt,
       updatedAt: review.updatedAt,
       ...this.#idle(review),
-      rounds: review.rounds.map(({ scopes, previous, ...r }) => ({ ...r })),
+      // The findings and the reviewer's notes are for the held page only.
+      rounds: review.rounds.map(({ scopes, previous, findings, more, reviewer, ...r }) => ({ ...r })),
     };
   }
 
@@ -386,7 +387,9 @@ export class Reviews {
         for (const rel of diff.modified) before.set(rel, await readRegular(path.join(folder, rel), CHANGED_FILE_MAX));
         const deleted = new Map();
         for (const rel of diff.deleted) deleted.set(rel, (await fs.promises.lstat(path.join(folder, rel))).size);
-        round.warnings.push(...await this.#warnings(textChanges(files, before, after, deleted)));
+        const checked = await this.#warnings(textChanges(files, before, after, deleted));
+        round.warnings.push(...checked.warnings);
+        if (checked.warnings.length) Object.assign(round, { findings: checked.findings, more: checked.more, reviewer: checked.reviewer });
         this.#save(review); // the warnings hold the preview before the files reach it
         const unsafe = await applyChanges(folder, [
           ...[...after].map(([rel, data]) => ({ path: rel, data })),
@@ -421,13 +424,19 @@ export class Reviews {
     }
   }
 
-  // Advisory on git sites: the floor's hits and the reviewer's refusal.
+  // Advisory on git sites: the floor's hits and the reviewer's refusal, and,
+  // for the held preview, where the changes bring in code or new hosts and
+  // what the reviewer said.
   async #warnings(changes) {
     const warnings = riskyPaths(changes).map((rel) => `adds or changes scripts, frames or event handlers in ${rel}`);
     const verdict = await askReviewer(this.reviewer, changes);
     if (verdict.error) warnings.push('reviewer could not check this round');
     else if (verdict.verdict !== 'allow') warnings.push(`reviewer: ${verdict.reason}`);
-    return warnings;
+    const reviewer = {
+      verdict: verdict.error ? 'unclear' : verdict.verdict, reason: verdict.reason ?? '', error: verdict.error ?? null,
+      notes: typeof verdict.notes === 'string' ? verdict.notes : '',
+    };
+    return { warnings, ...locateRisks(changes), reviewer };
   }
 
   #message(review, round) {

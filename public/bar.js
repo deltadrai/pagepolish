@@ -15,7 +15,9 @@
  * acknowledged, the server holds the preview (api/me says `held`). The bar
  * then shows the warnings and "Open the preview anyway", which acknowledges
  * them on the server (to anyone who may view); it never loads a held
- * preview by itself.
+ * preview by itself. The server's held page (#__pagepolish_held) lists the
+ * warnings itself and carries "Discard the review" and "Open the preview
+ * anyway": the bar runs those buttons and then only points to the page.
  * Where it shows: for anyone who comments, inside Annotate's own interface —
  * a "Polisher" section in the Comments panel (above its footer), a polisher
  * button in Annotate's toolbar whose badge counts the open threads (or says
@@ -50,6 +52,7 @@
       },
       idleShort: function (n) { return ' · idle ' + n + (n === 1 ? ' day' : ' days'); },
       openAnyway: 'Open the preview anyway', withWarnings: ' (with warnings)',
+      heldOnPage: 'Preview held: the warnings and your choices are on this page.',
       published: 'Published.', discarded: 'Discarded; the threads are open again.', failedRequest: 'The request failed.',
       phase: {
         new: 'No round yet', queued: 'Queued …', running: 'The polisher is revising the page …', ready: 'Preview ready',
@@ -74,6 +77,7 @@
       },
       idleShort: function (n) { return ' · seit ' + n + (n === 1 ? ' Tag' : ' Tagen') + ' ruhig'; },
       openAnyway: 'Vorschau trotzdem öffnen', withWarnings: ' (mit Warnungen)',
+      heldOnPage: 'Vorschau angehalten: die Warnungen und Ihre Wahl stehen auf dieser Seite.',
       published: 'Veröffentlicht.', discarded: 'Verworfen; die Diskussionen sind wieder offen.', failedRequest: 'Die Anfrage ist fehlgeschlagen.',
       phase: {
         new: 'Noch keine Runde', queued: 'In der Warteschlange …', running: 'Der Polisher überarbeitet die Seite …', ready: 'Vorschau bereit',
@@ -96,6 +100,8 @@
   var annotateUi = 'none';
   var seenBusy = false; // this page has seen the agent at work on it
   var diffOpen = false, diffText = null;
+  // The server's held page, whose buttons the bar runs.
+  var heldPage = document.getElementById('__pagepolish_held');
   try {
     notice = sessionStorage.getItem(NOTICE_KEY) || '';
     sessionStorage.removeItem(NOTICE_KEY);
@@ -421,8 +427,13 @@
   function warningList(warnings) {
     return el('ul', 'warnings', null, warnings.map(function (w) { return el('li', 'warning', w); }));
   }
-  // The review's warnings by round, and the button that acknowledges them.
+  // The review's warnings by round, and the button that acknowledges them;
+  // on the server's held page, which shows both, a pointer to it.
   function heldPart(parts, r) {
+    if (heldPage) {
+      parts.push(el('div', 'warning held-here', t.heldOnPage));
+      return;
+    }
     parts.push(warningList(warned(r).reduce(function (all, x) {
       return all.concat(x.warnings.map(function (w) { return t.round(x.n) + w; }));
     }, [])));
@@ -527,8 +538,33 @@
     }
   }
 
+  // The held page's own buttons: enabled while the preview is held for this
+  // user and no round runs (Discard only for editors), with the bar's problem.
+  function renderHeldPage() {
+    if (!heldPage) return;
+    var r = review();
+    var ready = !!(r && r.held && r.status === 'open' && !BUSY[r.phase]);
+    Array.prototype.forEach.call(heldPage.querySelectorAll('[data-pp-action]'), function (b) {
+      var action = b.getAttribute('data-pp-action');
+      b.disabled = acting || !ready || (action === 'discard' && !editing());
+      if (!b.hasAttribute('data-pp-wired')) {
+        b.setAttribute('data-pp-wired', '');
+        b.addEventListener('click', action === 'discard' ? discard : acknowledge);
+      }
+    });
+    var hint = heldPage.querySelector('[data-pp-hint]');
+    if (hint) hint.hidden = !!me; // the bar is here
+    var shown = heldPage.querySelector('[data-pp-problem]');
+    if (shown) {
+      shown.textContent = problem;
+      shown.hidden = !problem;
+    }
+  }
+
   function render() {
-    var show = editing() || heldHere();
+    renderHeldPage();
+    // On the held page, someone who only views needs nothing beyond the page.
+    var show = editing() || (heldHere() && !heldPage);
     var where = mount();
     var bar = where === 'dock' ? docked.bar : floating.bar;
     // Only one host is in the document: tests and assistive technology find

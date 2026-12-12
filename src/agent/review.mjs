@@ -7,7 +7,7 @@
 // agent's configuration. Git rounds turn a refusal into a warning, folder edits
 // follow [review].folder (spec 6.6).
 import crypto from 'node:crypto';
-import { isRisky } from '../workdir.mjs';
+import { isRisky, riskyFindings } from '../workdir.mjs';
 
 export const REVIEW_INSTRUCTIONS = `You are a security reviewer for a static website. You see only a diff: the
 change another agent made to the site's files. Judge whether the change is
@@ -45,6 +45,7 @@ Only that last line counts; a missing or unclear verdict is a refusal.
 const CONTEXT = 5;
 const DIFF_MAX = 200000;
 const REASON_MAX = 300;
+const NOTES_MAX = 8000;
 const NO_VERDICT = 'the reviewer gave no clear verdict';
 const BARE_REFUSAL = 'the reviewer refused without giving a reason';
 const TOO_LARGE = 'change too large to review automatically';
@@ -118,6 +119,14 @@ function readVerdict(answer) {
   return { verdict: 'refuse', reason: NO_VERDICT, clear: false };
 }
 
+// The reviewer's reasoning: its answer without the verdict line, clipped.
+function notesOf(answer) {
+  const lines = String(answer ?? '').trimEnd().split('\n');
+  if (/^verdict:/i.test((lines.at(-1) ?? '').replace(/[*_`]/g, '').trim())) lines.pop();
+  const notes = lines.join('\n').trim();
+  return notes.length > NOTES_MAX ? `${notes.slice(0, NOTES_MAX)}…` : notes;
+}
+
 export function parseVerdict(answer) {
   const { verdict, reason } = readVerdict(answer);
   return { verdict, reason };
@@ -156,7 +165,7 @@ export function makeChangeReviewer({ agent, settings }) {
       if (result.error) return refused(FAILED, result.error);
       if (result.stopReason !== 'end_turn') return refused(FAILED, `the reviewer stopped with ${result.stopReason}`);
       const { verdict, reason, clear } = readVerdict(result.text);
-      return { verdict, reason, error: clear ? null : NO_VERDICT };
+      return { verdict, reason, error: clear ? null : NO_VERDICT, notes: notesOf(result.text) };
     },
   };
 }
@@ -178,6 +187,14 @@ export const textChanges = (files, before, after, deleted = new Map()) => files.
 export const riskyPaths = (changes) => changes
   .filter((c) => c.after !== null && isRisky(c.path, c.before ?? '', c.after))
   .map((c) => c.path);
+
+// Where the changes bring in what the floor and the reviewer look for, for
+// the held preview to show: at most FINDINGS_MAX, and how many more there are.
+const FINDINGS_MAX = 50;
+export function locateRisks(changes) {
+  const all = changes.filter((c) => c.after !== null).flatMap((c) => riskyFindings(c.path, c.before ?? '', c.after));
+  return { findings: all.slice(0, FINDINGS_MAX), more: Math.max(0, all.length - FINDINGS_MAX) };
+}
 
 // The reviewer's verdict on `changes`; a reviewer that throws could not check.
 export async function askReviewer(reviewer, changes) {

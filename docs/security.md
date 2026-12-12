@@ -17,9 +17,17 @@ Read this before you give it to others.
   writes the preview, and anyone who can comment can ask it for something.
   Read a round's warnings before you open its preview. From the moment a
   round's warnings are known, the server holds the review's preview for
-  each user until that user presses **Open the preview anyway** in the Polisher section.
+  each user until that user presses **Open the preview anyway**.
   That acknowledgement is stored on the server; no link or URL can stand in
-  for it. A held preview's pages show only the warnings, and its other files
+  for it. In place of each of its pages a held preview shows a page of its
+  own: a warning, then what the round brought in (scripts, event handlers,
+  frames, `javascript:` URLs, forms, new external hosts and the like), each
+  with its file, line and the URL it loads or goes to, then the polisher's
+  answer and the reviewer's reasoning, and last the choices **Discard the
+  review** (editors only) and **Open the preview anyway**. Everything on it
+  is shown as text; none of the agent's code runs there. Where things are
+  is found by a best-effort scan; if the fixed check flagged a file but the
+  scan cannot point to the spot, the page says so. A held preview's other files
   are refused (409). A later round with warnings holds the preview again, and
   pagepolish never loads a held preview by itself. Files of a preview other than
   pages are sent with `Content-Security-Policy: sandbox`, so an SVG opened

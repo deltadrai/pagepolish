@@ -17,6 +17,7 @@ import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
+import { heldPage } from '../src/pages.mjs';
 import { startFakeOidc } from './fake-oidc.mjs';
 import { startFakeWebdav } from './fake-webdav.mjs';
 import { bareRepo, FIXTURE, gitHttpServer, readTree, tmpDir } from './helpers.mjs';
@@ -524,6 +525,99 @@ async function barGates() {
   await context.close();
 }
 
+// The server's held page carries the warnings and the choices itself: the
+// bar enables its "Discard the review" and "Open the preview anyway" and runs
+// them, and then only points to the page. Discard is for editors; while a
+// round runs neither button works. The page is the server's own (pages.mjs),
+// api/me is scripted.
+async function heldPageChoices() {
+  const context = await browser.newContext({ locale: 'en-US' });
+  const bar = fs.readFileSync(path.join(repoRoot, 'public', 'bar.js'), 'utf8');
+  const ID = '0123456789';
+  const PREVIEW = `/_pagepolish/preview/${ID}/a.html`;
+  const posts = [];
+  const loads = [];
+  let me = null;
+  let canDiscard = true;
+  const WARNED = { n: 1, status: 'ready', files: ['a.html'], summary: 'Added the widget.', commit: 'c0ffee1', error: null,
+    warnings: ['adds or changes scripts, frames or event handlers in a.html', 'reviewer: loads a script from evil.example'],
+    findings: [{ kind: 'script', file: 'a.html', line: 12, target: 'https://evil.example/w.js', excerpt: '<script src="https://evil.example/w.js"></script>' }],
+    reviewer: { verdict: 'refuse', reason: 'loads a script from evil.example', error: null, notes: 'The diff adds a script from a new host.' } };
+  const review = { id: ID, site: 'sample', requester: { name: 'Anna' } };
+  await context.route('http://held.test/**', (route) => {
+    const request = route.request();
+    const { pathname } = new URL(request.url());
+    if (pathname === '/_pagepolish/bar.js') return route.fulfill({ contentType: 'text/javascript; charset=utf-8', body: bar });
+    if (pathname === '/_pagepolish/api/me') {
+      // The live page is a site page with no reviews.
+      const live = new URL(request.url()).searchParams.get('path') !== PREVIEW;
+      const answer = live ? { user: me.user, token: 't', context: { kind: 'site', site: 'sample', scope: 'live~sample', page: 'a.html', live: '/sample/a.html', openThreads: 0 }, reviews: [] } : me;
+      return route.fulfill({ contentType: 'application/json', body: JSON.stringify(answer) });
+    }
+    if (request.method() === 'POST') {
+      posts.push({ pathname, body: request.postData() ? request.postDataJSON() : null, bearer: request.headers().authorization });
+      if (pathname.endsWith('/ack')) me.reviews[0].held = false;
+      if (pathname.endsWith('/discard')) me.reviews[0].status = 'discarded';
+      return route.fulfill({ contentType: 'application/json', body: JSON.stringify(me.reviews[0]) });
+    }
+    loads.push(pathname);
+    if (pathname === PREVIEW && me.reviews[0].held) {
+      const html = heldPage({ review, pending: [WARNED], live: '/sample/a.html', canDiscard, lang: 'en' });
+      return route.fulfill({ contentType: 'text/html; charset=utf-8', body: html.replace('</body>', '<script src="/_pagepolish/bar.js" defer></script></body>') });
+    }
+    return route.fulfill({ contentType: 'text/html; charset=utf-8', body: '<!doctype html><html><body><h1>Seite</h1><script src="/_pagepolish/bar.js" defer></script></body></html>' });
+  });
+  const who = { page: await context.newPage() };
+  const editor = { id: 'anna', name: 'Anna', roles: { view: true, comment: false, edit: true } };
+  const onPreview = (user, phase, held) => ({
+    user, token: 't', context: { kind: 'preview', site: 'sample', scope: ID, page: 'a.html', live: '/sample/a.html', openThreads: 0 },
+    reviews: [{ id: ID, site: 'sample', requester: 'Anna', status: 'open', phase, held, preview: `/_pagepolish/preview/${ID}/`, error: null, notice: null,
+      rounds: [{ ...WARNED, findings: undefined, reviewer: undefined }] }],
+  });
+  const inPage = (action) => who.page.locator(`#__pagepolish_held [data-pp-action="${action}"]`);
+  const enabled = (action) => until(async () => inPage(action).isEnabled({ timeout: 500 }).catch(() => false), 10_000);
+
+  me = onPreview(editor, 'ready', true);
+  await who.page.goto(`http://held.test${PREVIEW}`);
+  check(await enabled('ack') && await enabled('discard'), 'held page: the bar enables Discard and Open anyway');
+  check(await who.page.locator('[data-pp-hint]').isHidden(), 'held page: ... and hides the hint that it needs the bar');
+  check(/evil\.example\/w\.js/.test(await who.page.locator('.pp-finding').innerText()), 'held page: the script and where it loads from');
+  check(await barShows(who, '.held-here', /on this page/) && await inBar(who, 'button.open-anyway').count() === 0,
+    'held page: the bar points to the page instead of repeating the warnings');
+
+  // A round running: neither works.
+  me = onPreview(editor, 'running', true);
+  await who.page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+  check(await until(async () => await inPage('ack').isDisabled() && await inPage('discard').isDisabled()), 'held page: no choice while a round runs');
+
+  // Open anyway acknowledges round 1, then loads the page.
+  me = onPreview(editor, 'ready', true);
+  await who.page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+  await enabled('ack');
+  const before = loads.length;
+  await inPage('ack').click();
+  check(await until(async () => loads.length > before && posts.length === 1, 10_000)
+    && posts[0].pathname === `/_pagepolish/api/reviews/${ID}/ack` && posts[0].body.round === 1 && posts[0].bearer === 'Bearer t',
+  `held page: Open anyway acknowledges round 1 and loads the preview (${JSON.stringify(posts)})`);
+
+  // Discard discards and goes to the live page.
+  me = onPreview(editor, 'ready', true);
+  await who.page.goto(`http://held.test${PREVIEW}`);
+  await enabled('discard');
+  await inPage('discard').click();
+  check(await until(async () => posts.length === 2 && posts[1].pathname === `/_pagepolish/api/reviews/${ID}/discard`
+    && new URL(who.page.url()).pathname === '/sample/a.html', 10_000), 'held page: Discard discards the review and goes to the live page');
+
+  // Someone who only views: Open anyway, no Discard, no bar of its own.
+  canDiscard = false;
+  me = onPreview({ ...editor, id: 'carl', roles: { view: true, comment: false, edit: false } }, 'ready', true);
+  await who.page.goto(`http://held.test${PREVIEW}`);
+  check(await enabled('ack') && await inPage('discard').count() === 0, 'held page: a viewer can open anyway but not discard');
+  await sleep(1000);
+  check(await barText(who) === '', 'held page: ... and gets no bar beside the page');
+  await context.close();
+}
+
 // While the polisher works, its toolbar button and the collapsed Review pill
 // pulse; the badge is not the signal (it only counts threads or says "!").
 // Annotate's interface is stood in for by the few elements the bar attaches
@@ -669,6 +763,7 @@ try {
   check(await until(async () => (await fetch(`${BASE}/healthz`)).ok, 30_000, 200), 'the server starts');
   browser = await chromium.launch();
   await barGates();
+  await heldPageChoices();
   await polisherWorking();
   const anna = await person('anna', 'de-DE');
   const ben = await person('ben', 'en-US');

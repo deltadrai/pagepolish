@@ -317,7 +317,7 @@ test('/ is the folder index if there is one, else the site list', async (t) => {
   const without = await startApp(t, { dav: FILES });
   const list = await without.browser().follow('/');
   assert.equal(list.status, 200);
-  assert.match(await list.text(), /<a href="\/sample\/">sample<\/a>/);
+  assert.match(await list.text(), /<a href="\/sample\/"><span>sample<\/span>/);
 });
 
 test('without a [folder] section every other path is a 404', async (t) => {

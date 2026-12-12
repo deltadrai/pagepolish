@@ -70,7 +70,7 @@ test('directories, the site list and unknown paths', async (t) => {
   await b.follow('/');
   const home = await b.request('/');
   assert.equal(home.status, 200);
-  assert.match(await home.text(), /<a href="\/sample\/">sample<\/a>/);
+  assert.match(await home.text(), /<a href="\/sample\/"><span>sample<\/span>/);
 
   const noSlash = await b.request('/sample');
   assert.equal(noSlash.status, 301);
@@ -80,6 +80,37 @@ test('directories, the site list and unknown paths', async (t) => {
   assert.equal((await b.request('/nosuchsite/')).status, 404);
   assert.equal((await b.request('/sample/missing.html')).status, 404);
   assert.equal((await b.request('/healthz')).status, 200);
+});
+
+// The server's own pages share Annotate's look; a browser loading a page gets
+// errors as such a page, anything else (fetch, scripts, curl) plain text.
+test('server pages and browser errors in the pagepolish layout, English or German', async (t) => {
+  const { browser: newBrowser } = await setup(t);
+  const b = newBrowser();
+  await b.follow('/');
+  const PAGE = 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8';
+  const home = await (await b.request('/', { headers: { Accept: PAGE } })).text();
+  assert.match(home, /<main class="pp-page">.*<h1>Sites<\/h1>/);
+  assert.match(home, /<form method="post" action="\/_pagepolish\/logout"><button class="pp-btn pp-quiet" type="submit">Sign out<\/button><\/form>/);
+
+  const missing = await b.request('/sample/missing.html', { headers: { Accept: PAGE } });
+  assert.equal(missing.status, 404);
+  assert.match(missing.headers.get('content-type'), /^text\/html/);
+  assert.equal(missing.headers.get('cache-control'), 'no-store');
+  const page = await missing.text();
+  assert.match(page, /<div class="pp-status">404<\/div><h1>Page not found<\/h1>/);
+  assert.match(page, /<a class="pp-btn" href="\/">Back to the sites<\/a>/);
+  const german = await (await b.request('/nosuchsite/', { headers: { Accept: PAGE, 'Accept-Language': 'de-DE,de;q=0.9,en;q=0.5' } })).text();
+  assert.match(german, /<html lang="de">.*<h1>Seite nicht gefunden<\/h1>/);
+
+  for (const accept of [undefined, '*/*', 'application/json']) {
+    const plain = await b.request('/sample/missing.html', { headers: accept ? { Accept: accept } : {} });
+    assert.equal(plain.status, 404);
+    assert.match(plain.headers.get('content-type'), /^text\/plain/);
+    assert.equal(await plain.text(), 'Not found', `plain for ${accept}`);
+  }
+  const api = await b.request('/_pagepolish/api/nothing', { headers: { Accept: PAGE } });
+  assert.match(api.headers.get('content-type'), /^application\/json/, 'the API stays JSON');
 });
 
 test('/healthz needs no login', async (t) => {
@@ -148,7 +179,7 @@ test('callback with a bad state is a 400 and no session', async (t) => {
   back.searchParams.set('state', 'forged');
   const res = await b.request(`${base}${back.pathname}${back.search}`);
   assert.equal(res.status, 400);
-  assert.match(await res.text(), /Sign-in failed/);
+  assert.match(await res.text(), /<main class="pp-page">.*<h1>Sign-in failed<\/h1>.*href="\/_pagepolish\/login\?next=\/">Try again</);
   assert.equal(res.headers.getSetCookie().some((c) => c.startsWith('pagepolish_session=') && !/Max-Age=0/.test(c)), false);
   assert.doesNotMatch(b.cookie(), /pagepolish_session/);
   assert.match(logs.join('\n'), /sign-in failed: state does not match/);

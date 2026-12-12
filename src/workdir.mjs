@@ -277,3 +277,115 @@ export function isRisky(file, before, after) {
   const [old, now] = [before, after].map(tally);
   return now.some((n, i) => n > old[i]);
 }
+
+// ---- Risky edits: where they are ----
+// What a held preview shows its visitor: the elements a change brings in, by
+// kind, with the file, line and the URL they load or go to. For display only:
+// isRisky above decides; this locates. A regex scan like the floor, so it can
+// miss what the floor caught (an encoded tag): then one "unlocated" finding
+// stands for the file.
+
+// An opening tag; quoted attribute values may contain ">". No "<" inside, so
+// a scan from each "<" ends at the next one (linear); a tag that hides one in
+// a value is missed here and shows as "unlocated" if the floor caught it.
+const TAG = /<([a-z][a-z0-9-]*)\b((?:[^<>"']|"[^<"]*"|'[^<']*')*)>/gi;
+const ATTR = /([^\s"'>/=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+)))?/g;
+const URL_ATTRS = ['src', 'href', 'data', 'action', 'formaction', 'poster', 'srcset', 'content'];
+const FRAMES = new Set(['iframe', 'frame']);
+const OBJECTS = new Set(['object', 'embed']);
+const EXCERPT_MAX = 160;
+// Kinds the floor stands for: when it flags a file, one of these is shown.
+const FLOOR_KINDS = new Set(['script', 'script-file', 'handler', 'javascript-url', 'frame', 'object']);
+
+const squeeze = (s) => s.replace(SPACES, ' ').trim();
+const excerptOf = (s) => {
+  const one = squeeze(s);
+  return one.length > EXCERPT_MAX ? `${one.slice(0, EXCERPT_MAX)}…` : one;
+};
+
+function attributes(source) {
+  const attrs = new Map();
+  for (const m of source.matchAll(ATTR)) {
+    const name = m[1].toLowerCase();
+    if (!attrs.has(name)) attrs.set(name, m[2] ?? m[3] ?? m[4] ?? '');
+  }
+  return attrs;
+}
+
+// The host of an absolute or protocol-relative URL, or null.
+function hostOf(url) {
+  const m = /^\s*(?:[a-z][a-z0-9+.-]*:)?\/\/([^/?#\s]+)/i.exec(url);
+  return m ? m[1].toLowerCase().replace(/^[^@]*@/, '') : null;
+}
+const firstUrl = (name, value) => (name === 'srcset' ? value.trim().split(/[\s,]+/)[0] ?? '' : name === 'content' ? value.replace(/^[^;]*;\s*url\s*=\s*/i, '') : value);
+
+// Everything of interest in `text`, in order: { kind, at, key, target, excerpt }.
+function scan(text) {
+  const items = [];
+  // `source` tells items apart; `shown` (the whole tag for an attribute) is what the page shows.
+  const add = (kind, at, source, target = null, shown = source) => items.push({ kind, at, key: `${kind}\0${squeeze(source)}`, target, excerpt: excerptOf(shown) });
+  for (const m of text.matchAll(SCRIPT_REGION)) {
+    const open = /^<script\b((?:[^>"']|"[^"]*"|'[^']*')*)>?/i.exec(m[0]);
+    add('script', m.index, m[0], attributes(open?.[1] ?? '').get('src') || null);
+  }
+  for (const m of text.matchAll(TAG)) {
+    const tag = m[1].toLowerCase();
+    const attrs = attributes(m[2]);
+    const kind = FRAMES.has(tag) ? 'frame' : OBJECTS.has(tag) ? 'object' : tag === 'form' ? 'form' : tag === 'base' ? 'base'
+      : tag === 'meta' && attrs.has('http-equiv') ? 'meta' : null;
+    // content= is a URL only in <meta http-equiv="refresh" content="0; url=…">.
+    const url = URL_ATTRS.filter((name) => name !== 'content' || kind === 'meta')
+      .map((name) => attrs.has(name) && { name, value: firstUrl(name, attrs.get(name)) }).find(Boolean) || null;
+    if (kind) add(kind, m.index, m[0], (kind === 'form' ? attrs.get('action') : kind === 'base' ? attrs.get('href') : url?.value) || null);
+    for (const [name, value] of attrs) {
+      if (/^on[a-z]+$/.test(name)) add('handler', m.index, `${name}="${value}"`, null, m[0]);
+      else if (URL_ATTRS.includes(name) && /^\s*javascript:/i.test(decode(value))) add('javascript-url', m.index, `${name}="${value}"`, value, m[0]);
+    }
+    if (!kind && tag !== 'script' && url && hostOf(url.value)) items.push({ kind: 'resource', at: m.index, key: null, host: hostOf(url.value), target: url.value, excerpt: excerptOf(m[0]) });
+  }
+  return items.sort((a, b) => a.at - b.at);
+}
+
+// 1-based line of each offset, for offsets in ascending order.
+function lineOf(text) {
+  let line = 1;
+  let pos = 0;
+  return (at) => {
+    for (let i = text.indexOf('\n', pos); i !== -1 && i < at; i = text.indexOf('\n', i + 1)) line++;
+    pos = Math.max(pos, at);
+    return line;
+  };
+}
+
+// The elements the change of `file` from `before` to `after` brings in:
+// [{ kind, file, line, target, excerpt }]. kind is script, script-file,
+// handler, javascript-url, frame, object, form, base, meta, resource (a link
+// or resource on a host `before` never loads from) or unlocated.
+export function riskyFindings(file, before, after) {
+  if (before === after || after === null || after === undefined) return [];
+  if (SCRIPT_FILE.test(file)) return [{ kind: 'script-file', file, line: null, target: null, excerpt: null }];
+  const old = scan(before ?? '');
+  const seen = new Map();
+  for (const item of old) if (item.key) seen.set(item.key, (seen.get(item.key) ?? 0) + 1);
+  const hosts = new Set(old.filter((item) => item.host).map((item) => item.host));
+  for (const m of (before ?? '').matchAll(TAG)) {
+    for (const [name, value] of attributes(m[2])) if (URL_ATTRS.includes(name) && hostOf(firstUrl(name, value))) hosts.add(hostOf(firstUrl(name, value)));
+  }
+  const line = lineOf(after);
+  const found = [];
+  for (const item of scan(after)) {
+    if (item.key) {
+      const left = seen.get(item.key) ?? 0;
+      if (left) {
+        seen.set(item.key, left - 1);
+        continue;
+      }
+    } else if (hosts.has(item.host)) continue;
+    else hosts.add(item.host); // one finding per new host
+    found.push({ kind: item.kind, file, line: line(item.at), target: item.target, excerpt: item.excerpt });
+  }
+  if (isRisky(file, before ?? '', after) && !found.some((f) => FLOOR_KINDS.has(f.kind))) {
+    found.unshift({ kind: 'unlocated', file, line: null, target: null, excerpt: null });
+  }
+  return found;
+}
