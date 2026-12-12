@@ -230,10 +230,13 @@ async function reply(who, threadText, text) {
   await thread.locator('.an-replybox button.an-primary').click();
 }
 
-const inBar = (who, selector) => who.page.locator(`#__pagepolish_bar ${selector}`);
+// The agent's controls: docked in Annotate's Comments panel for anyone who
+// comments, in the floating card otherwise. Only one of the two is ever in the
+// document.
+const inBar = (who, selector) => who.page.locator(`#__pagepolish_agent ${selector}, #__pagepolish_bar ${selector}`);
 const barText = (who, selector = '.bar') => inBar(who, selector).first().innerText({ timeout: 1000 }).catch(() => '');
 const barShows = (who, selector, re, timeout = 10_000) => until(async () => re.test(await barText(who, selector)), timeout);
-// Annotate's panel may lie over the bar, so the click is dispatched, once the button is enabled.
+// The docked section may sit in a closed panel, so the click is dispatched, once the button is enabled.
 async function press(who, action) {
   const button = inBar(who, `button[data-action="${action}"]`);
   await until(() => button.isEnabled({ timeout: 500 }), 20_000);
@@ -519,6 +522,59 @@ async function barGates() {
   await context.close();
 }
 
+// The agent lives in Annotate's interface: a section of the Comments panel
+// right above Annotate's footer, a toolbar button whose badge counts the open
+// threads and opens the panel, no floating card. ben (comment) gets neither.
+// On a phone the section is part of the bottom sheet.
+async function agentInAnnotate(anna, ben) {
+  const { page } = anna;
+  check(await page.locator('#__pagepolish_bar').count() === 0, 'agent in Annotate: no floating card next to Annotate');
+  check(await page.evaluate(() => {
+    const section = document.getElementById('__pagepolish_agent');
+    return Boolean(section) && section.parentElement?.id === '__an_panel' && section.nextElementSibling?.id === '__an_foot';
+  }), "agent in Annotate: the section sits in the Comments panel, above Annotate's footer");
+  if (await page.locator('#__an_panel.an-open').count()) await page.locator('#__an_panel .an-x').click();
+  const launch = page.locator('#__an_launch');
+  if (await launch.isVisible()) await launch.click();
+  const button = page.locator('#__an_bar button[data-pp="agent"]');
+  check(await button.isVisible() && (await button.locator('.an-count').innerText()) === '1', 'agent in Annotate: the toolbar button counts the open thread');
+  const comments = await page.evaluate(() => {
+    const b = document.querySelector('#__an_bar button[data-pp="agent"]');
+    return b?.nextElementSibling?.getAttribute('aria-label');
+  });
+  check(comments === 'Comments', `agent in Annotate: the button sits before Comments (${comments})`);
+  await button.click();
+  check(await until(async () => (await page.locator('#__an_panel.an-open').count()) === 1 && await inBar(anna, 'button[data-action="send"]').isVisible()),
+    'agent in Annotate: the button opens the panel with Send to agent in view');
+  check(await ben.page.locator('#__an_bar button[data-pp="agent"]').isVisible() === false, 'agent in Annotate: ben has no agent button');
+  // The section takes Annotate's theme: its text colour is Annotate's --an-fg.
+  const colours = await page.evaluate(() => {
+    const fg = getComputedStyle(document.getElementById('__an_host')).getPropertyValue('--an-fg').trim();
+    const bar = document.getElementById('__pagepolish_agent').shadowRoot.querySelector('.bar');
+    const probe = document.createElement('span');
+    probe.style.color = fg;
+    document.body.appendChild(probe);
+    const want = getComputedStyle(probe).color;
+    probe.remove();
+    return { want, got: getComputedStyle(bar).color };
+  });
+  check(colours.want === colours.got, `agent in Annotate: the section uses Annotate's colours (${colours.got})`);
+  // A phone: the panel is a bottom sheet, and the section is on screen in it.
+  await page.setViewportSize({ width: 390, height: 800 });
+  const box = await until(async () => {
+    const b = await inBar(anna, 'button[data-action="send"]').boundingBox();
+    return b && b.y >= 0 && b.y + b.height <= 800 && b.x >= 0 && b.x + b.width <= 390 ? b : null;
+  });
+  check(Boolean(box), 'agent in Annotate: on a phone the section is inside the bottom sheet');
+  await page.screenshot({ path: path.join(T, 'agent-panel-phone.png') });
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await page.screenshot({ path: path.join(T, 'agent-panel.png') });
+  if (process.env.E2E_SCREENSHOTS) {
+    for (const name of ['agent-panel.png', 'agent-panel-phone.png']) fs.copyFileSync(path.join(T, name), path.join(process.env.E2E_SCREENSHOTS, name));
+  }
+  await page.locator('#__an_panel .an-x').click();
+}
+
 // ben (comment, not edit) may not send, publish or discard; nobody may from another origin.
 async function guards(anna, ben, reviewId) {
   await visit(ben, SHEET_URL);
@@ -558,7 +614,8 @@ try {
   await discussion('git site', SHEET_URL, 'main h1', anna, ben, WISH_A);
   check(await barShows(anna, '.count', ONE), "anna's bar shows 1 offene Diskussion");
   check(await inBar(anna, 'button[data-action="send"]').count() === 1, "anna's bar has the send control");
-  check(await ben.page.locator('#__pagepolish_bar button').count() === 0 && await barText(ben) === '', "ben's bar on the same page has none");
+  check(await ben.page.locator('#__pagepolish_bar button, #__pagepolish_agent button').count() === 0 && await barText(ben) === '', "ben's bar on the same page has none");
+  await agentInAnnotate(anna, ben);
 
   await discussion('folder', FOLDER_URL, 'h1', anna, ben);
   check(await barShows(anna, '.count', ONE), "anna's bar on the folder page shows 1 offene Diskussion");

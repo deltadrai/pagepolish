@@ -17,13 +17,13 @@ Read this before you give it to others.
   writes the preview, and anyone who can comment can ask it for something.
   Read a round's warnings before you open its preview. From the moment a
   round's warnings are known, the server holds the review's preview for
-  each user until that user presses **Open the preview anyway** in the bar.
+  each user until that user presses **Open the preview anyway** in the Agent section.
   That acknowledgement is stored on the server; no link or URL can stand in
   for it. A held preview's pages show only the warnings, and its other files
   are refused (409). A later round with warnings holds the preview again, and
-  the bar never loads a held preview by itself. Files of a preview other than
+  pagepolish never loads a held preview by itself. Files of a preview other than
   pages are sent with `Content-Security-Policy: sandbox`, so an SVG opened
-  directly cannot run script. On the live page the bar marks reviews with
+  directly cannot run script. On the live page the Agent section marks reviews with
   warnings.
 - **Folder pages go live at once.** Nobody sees a folder edit before it is
   published, so it is written only if two checks agree. First, a small fixed

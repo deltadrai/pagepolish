@@ -16,6 +16,16 @@
  * then shows the warnings and "Open the preview anyway", which acknowledges
  * them on the server (to anyone who may view); it never loads a held
  * preview by itself.
+ * Where it shows: for anyone who comments, inside Annotate's own interface —
+ * an "Agent" section in the Comments panel (above its footer), an agent
+ * button in Annotate's toolbar whose badge counts the open threads (or says
+ * that the agent works, or that warnings wait), and a dot on the collapsed
+ * Review pill while the agent works. Annotate 1.6.0 has no extension API, so
+ * this relies on its element ids (#__an_panel, #__an_foot, #__an_bar,
+ * #__an_launch) and theme variables (--an-*); it re-attaches when Annotate
+ * rebuilds its interface. Without Annotate (view only: a held preview's
+ * warnings and "Open the preview anyway") or when its interface cannot be
+ * found, the same content shows in a floating card of its own.
  * Server and comment text only ever goes in as textContent.
  * One file, no build step, no dependencies. */
 (function () {
@@ -28,6 +38,7 @@
   var STRINGS = {
     en: {
       openThreads: function (n) { return n === 1 ? '1 open thread' : n + ' open threads'; },
+      agent: 'Agent', agentTip: 'Agent  ·  open threads, rounds, publish', working: 'The agent is working',
       send: 'Send to agent', publish: 'Publish', discard: 'Discard', preview: 'Preview', live: 'Live page',
       changes: 'Changes', loading: 'Loading …', round: function (n) { return 'Round ' + n + ': '; },
       reviewBy: function (name) { return 'Review by ' + name + ': '; },
@@ -46,6 +57,7 @@
     },
     de: {
       openThreads: function (n) { return n === 1 ? '1 offene Diskussion' : n + ' offene Diskussionen'; },
+      agent: 'KI-Agent', agentTip: 'KI-Agent  ·  offene Diskussionen, Runden, Veröffentlichen', working: 'Der Agent arbeitet',
       send: 'An Agent senden', publish: 'Veröffentlichen', discard: 'Verwerfen', preview: 'Vorschau', live: 'Live-Seite',
       changes: 'Änderungen', loading: 'Wird geladen …', round: function (n) { return 'Runde ' + n + ': '; },
       reviewBy: function (name) { return 'Review von ' + name + ': '; },
@@ -67,6 +79,10 @@
   var BUSY = { queued: 1, running: 1, publishing: 1 };
 
   var me = null, timer = 0, leaving = false, annotating = false, acting = false, problem = '', notice = '';
+  // Annotate's interface: 'none' (not started), 'waiting' (started, interface
+  // not found yet), 'ready' (the agent section sits in its panel) or 'failed'
+  // (not found in time: the floating card takes over).
+  var annotateUi = 'none';
   var seenBusy = false; // this page has seen the agent at work on it
   var diffOpen = false, diffText = null;
   try {
@@ -109,7 +125,13 @@
       auth: { getToken: getToken, getReviewer: getReviewer, onUnauthorized: onUnauthorized },
     };
     annotating = true;
+    annotateUi = 'waiting';
     render();
+    // Annotate builds its interface synchronously in init(); give it a moment
+    // before the floating card takes over (a page that loads it slowly).
+    setTimeout(function () {
+      if (annotateUi === 'waiting') { annotateUi = 'failed'; render(); }
+    }, 4000);
     // Annotate starts itself from window.AnnotateConfig when its script runs,
     // so no unconfigured instance ever appears; a copy the page brought some
     // other way is started again with this configuration.
@@ -117,11 +139,16 @@
     var ours = function () { return window.Annotate.config && window.Annotate.config.reviewId === context.scope; };
     if (window.Annotate) {
       window.Annotate.init(config);
+      render();
       return;
     }
     var script = document.createElement('script');
     script.src = APP + '/annotate.js';
-    script.onload = function () { if (window.Annotate && !ours()) window.Annotate.init(config); };
+    script.onload = function () {
+      if (window.Annotate && !ours()) window.Annotate.init(config);
+      render();
+    };
+    script.onerror = function () { annotateUi = 'failed'; render(); };
     document.head.appendChild(script);
   }
 
@@ -247,11 +274,11 @@
   }
 
   // ---- the bar ----------------------------------------------------------------
-  var host = document.createElement('div');
-  host.id = '__pagepolish_bar';
-  var root = host.attachShadow({ mode: 'open' });
-  root.innerHTML = '<style>' +
-    ':host{all:initial}' +
+  // The same content goes into one of two shadow roots: the floating card, or
+  // the section docked in Annotate's Comments panel. The docked one inherits
+  // Annotate's theme variables (light, dark, accent) through the shadow
+  // boundary; the floating one falls back to its own colours.
+  var CARD_CSS = ':host{all:initial}' +
     '.bar{position:fixed;right:16px;bottom:16px;z-index:2147482000;max-width:min(380px,calc(100vw - 32px));max-height:70vh;overflow:auto;' +
     'font:13px/1.4 system-ui,-apple-system,"Segoe UI",sans-serif;color:#1f2328;background:#fff;' +
     'border:1px solid #d0d7de;border-radius:10px;box-shadow:0 4px 16px rgba(0,0,0,.12);padding:6px 12px}' +
@@ -267,10 +294,51 @@
     'summary{cursor:pointer}' +
     'pre{max-height:40vh;overflow:auto;font:12px/1.35 ui-monospace,monospace;background:#f6f8fa;padding:6px;margin:4px 0;white-space:pre}' +
     'ul{padding-left:18px}' +
+    '.head{display:none}' +
     '[hidden]{display:none}' +
-    '@media print{.bar{display:none}}' +
-    '</style><div class="bar" hidden></div>';
-  var bar = root.querySelector('.bar');
+    '@media print{.bar{display:none}}';
+  // Docked: a band of the panel between the threads and Annotate's footer.
+  var DOCK_CSS = ':host{display:block;flex:none}' +
+    '.bar{position:static;max-width:none;max-height:min(42vh,380px);overflow:auto;z-index:auto;' +
+    'font:13px/1.45 var(--an-font,system-ui,sans-serif);color:var(--an-fg,#17171f);background:var(--an-surface-2,#f6f6f8);' +
+    'border:0;border-top:1px solid var(--an-border,rgba(22,22,34,.09));border-radius:0;box-shadow:none;padding:10px 16px 12px}' +
+    '.bar.beside{right:auto;bottom:auto}' +
+    '.bar>*{margin:6px 0}' +
+    '.head{display:flex;align-items:center;gap:6px;margin:0 0 4px;font:600 10.5px var(--an-font,system-ui,sans-serif);' +
+    'letter-spacing:.06em;text-transform:uppercase;color:var(--an-muted,#84848f)}' +
+    '.head svg{width:14px;height:14px;flex:none}' +
+    'button{padding:5px 11px;border:1px solid var(--an-border-strong,rgba(22,22,34,.16));border-radius:9px;' +
+    'background:var(--an-surface,#fff);color:var(--an-fg,#17171f);font:500 12.5px var(--an-font,system-ui,sans-serif)}' +
+    'button:hover:not(:disabled){background:var(--an-surface-2,#f6f6f8)}' +
+    'button.primary{background:var(--an-btn-bg,#17171f);border-color:var(--an-btn-bg,#17171f);color:var(--an-btn-fg,#fff)}' +
+    'button.primary:hover:not(:disabled){background:var(--an-btn-bg,#17171f);opacity:.88}' +
+    'a{color:inherit;text-decoration:underline;text-underline-offset:2px}' +
+    '.count{font-weight:600}' +
+    '.error{color:var(--an-danger,#e11d48)}.notice{color:var(--an-ok,#10b981)}.warning{color:#b45309}' +
+    'pre{background:var(--an-surface,#fff);border:1px solid var(--an-border,rgba(22,22,34,.09));border-radius:8px;padding:8px;max-height:30vh}' +
+    'ul{margin:4px 0;padding-left:18px}';
+  // A small sparkle: the agent, in Annotate's line-icon style.
+  var AGENT_ICON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+    '<path d="M11 3.5l1.9 4.9 4.9 1.9-4.9 1.9L11 17.1l-1.9-4.9-4.9-1.9 4.9-1.9z"/><path d="M18.5 14.5l.9 2.1 2.1.9-2.1.9-.9 2.1-.9-2.1-2.1-.9 2.1-.9z"/></svg>';
+  // Light-DOM styles for what goes into Annotate's toolbar and Review pill.
+  var LIGHT_CSS = '#__an_bar [data-pp="agent"] .an-count[data-pp-state="busy"]{background:var(--an-ok,#10b981);animation:__pp_pulse 1.2s ease-in-out infinite}' +
+    '#__an_bar [data-pp="agent"] .an-count[data-pp-state="warn"]{background:#d97706}' +
+    '#__an_launch [data-pp="dot"]{position:absolute;top:-3px;right:-3px;width:12px;height:12px;border-radius:50%;' +
+    'border:2px solid var(--an-surface,#fff);background:var(--an-ok,#10b981);animation:__pp_pulse 1.2s ease-in-out infinite;pointer-events:none}' +
+    '#__an_launch [data-pp="dot"][data-pp-state="warn"]{background:#d97706;animation:none}' +
+    '@keyframes __pp_pulse{50%{opacity:.35}}' +
+    '@media (prefers-reduced-motion:reduce){#__an_bar [data-pp="agent"] .an-count,#__an_launch [data-pp="dot"]{animation:none}}';
+
+  function shadowHost(id, css) {
+    var node = document.createElement('div');
+    node.id = id;
+    var shadow = node.attachShadow({ mode: 'open' });
+    shadow.innerHTML = '<style>' + css + '</style><div class="bar" hidden></div>';
+    return { host: node, bar: shadow.querySelector('.bar') };
+  }
+  var floating = shadowHost('__pagepolish_bar', CARD_CSS);
+  var docked = shadowHost('__pagepolish_agent', CARD_CSS + DOCK_CSS);
+  var agentButton = null, launchDot = null;
 
   // An element with a class, its text set as textContent, and children.
   function el(tag, cls, text, children) {
@@ -294,7 +362,7 @@
   }
   function countRow(onSend) {
     var n = me.context.openThreads;
-    return el('div', 'row', null, [el('span', 'count', t.openThreads(n)), el('span', '', ' · '), button('send', t.send, onSend, n > 0 && !busy())]);
+    return el('div', 'row', null, [el('span', 'count', t.openThreads(n)), el('span', '', ' · '), button('send', t.send, onSend, n > 0 && !busy(), true)]);
   }
 
   function sitePart(parts) {
@@ -357,15 +425,108 @@
     else if (j.status === 'done' && j.message) parts.push(el('div', 'message', j.message));
   }
 
+  // Puts the agent section into Annotate's panel (above its footer), the agent
+  // button into its toolbar (before Comments) and the dot onto its Review
+  // pill, wherever they are missing: Annotate rebuilds its interface when it
+  // is initialised again. False while its panel is not there.
+  function attach() {
+    var panel = document.getElementById('__an_panel');
+    var foot = document.getElementById('__an_foot');
+    if (!panel || !foot || foot.parentNode !== panel) return false;
+    if (docked.host.parentNode !== panel || docked.host.nextSibling !== foot) panel.insertBefore(docked.host, foot);
+    if (!document.getElementById('__pagepolish_agent_style')) {
+      var style = document.createElement('style');
+      style.id = '__pagepolish_agent_style';
+      style.textContent = LIGHT_CSS;
+      document.head.appendChild(style);
+    }
+    var toolbar = document.getElementById('__an_bar');
+    if (toolbar && (!agentButton || agentButton.parentNode !== toolbar)) {
+      agentButton = document.createElement('button');
+      agentButton.type = 'button';
+      agentButton.className = 'an-btn';
+      agentButton.setAttribute('data-pp', 'agent');
+      agentButton.setAttribute('data-tip', t.agentTip);
+      agentButton.title = t.agentTip;
+      agentButton.setAttribute('aria-label', t.agent);
+      agentButton.innerHTML = AGENT_ICON; // a constant, no server text
+      var badge = document.createElement('span');
+      badge.className = 'an-count';
+      badge.style.display = 'none';
+      agentButton.appendChild(badge);
+      agentButton.addEventListener('click', function () {
+        if (window.Annotate && window.Annotate.open) window.Annotate.open();
+        docked.bar.scrollTop = 0;
+      });
+      var comments = toolbar.querySelector('button[aria-label="Comments"]');
+      toolbar.insertBefore(agentButton, comments || null);
+    }
+    var launch = document.getElementById('__an_launch');
+    if (launch && (!launchDot || launchDot.parentNode !== launch)) {
+      launchDot = document.createElement('span');
+      launchDot.setAttribute('data-pp', 'dot');
+      launchDot.hidden = true;
+      launch.appendChild(launchDot);
+    }
+    annotateUi = 'ready';
+    return true;
+  }
+
+  // Which host shows the content: the panel when Annotate runs for this user
+  // and its interface is there, nothing while it is still being set up, the
+  // floating card otherwise.
+  function mount() {
+    // Someone who comments gets Annotate right after this first answer: wait
+    // for it rather than flash the floating card.
+    if (!annotating && !(me && me.context && me.user.roles.comment)) return 'float';
+    if (attach()) return 'dock';
+    return annotateUi === 'failed' ? 'float' : 'wait';
+  }
+
+  // The toolbar button's badge and the Review pill's dot.
+  function renderMarks(show) {
+    if (agentButton) {
+      agentButton.style.display = show ? '' : 'none';
+      var badge = agentButton.querySelector('.an-count');
+      var state = '', text = '';
+      if (show && heldHere()) { state = 'warn'; text = '!'; }
+      else if (show && busy()) { state = 'busy'; text = '…'; }
+      else if (show && editing() && me.context.openThreads > 0) text = String(me.context.openThreads);
+      badge.textContent = text;
+      badge.style.display = text ? '' : 'none';
+      if (state) badge.setAttribute('data-pp-state', state);
+      else badge.removeAttribute('data-pp-state');
+      agentButton.setAttribute('aria-label', t.agent + (busy() ? ' · ' + t.working : editing() ? ' · ' + t.openThreads(me.context.openThreads) : ''));
+    }
+    if (launchDot) {
+      var dot = show && (heldHere() ? 'warn' : busy() ? 'busy' : '');
+      launchDot.hidden = !dot;
+      launchDot.setAttribute('data-pp-state', dot || '');
+      launchDot.title = dot === 'busy' ? t.working : '';
+    }
+  }
+
   function render() {
     var show = editing() || heldHere();
-    bar.hidden = !show;
-    bar.className = 'bar' + (annotating ? ' beside' : '');
-    if (!show) {
+    var where = mount();
+    var bar = where === 'dock' ? docked.bar : floating.bar;
+    // Only one host is in the document: tests and assistive technology find
+    // the agent's controls once.
+    if (where === 'dock') floating.host.remove();
+    else if (!floating.host.isConnected && document.body) document.body.appendChild(floating.host);
+    var idle = where === 'dock' ? floating.bar : docked.bar;
+    idle.hidden = true;
+    idle.replaceChildren();
+    renderMarks(show && where === 'dock');
+    bar.hidden = !show || where === 'wait';
+    bar.className = 'bar' + (annotating && where === 'float' ? ' beside' : '');
+    if (bar.hidden) {
       bar.replaceChildren();
       return;
     }
-    var parts = [];
+    var head = el('div', 'head', null, [el('span', 'icon'), el('span', '', t.agent)]);
+    head.firstChild.innerHTML = AGENT_ICON; // a constant, no server text
+    var parts = [head];
     if (notice) parts.push(el('div', 'notice', notice));
     var kind = me.context.kind;
     if (!editing()) heldPart(parts, review());
@@ -388,7 +549,17 @@
     }, delay);
   }
 
-  document.body.appendChild(host);
+  document.body.appendChild(floating.host);
+  // A host page or Annotate that rebuilds the body or Annotate's interface
+  // takes the section with it: put it back.
+  var reattach = 0;
+  new MutationObserver(function () {
+    if (!annotating || reattach) return;
+    reattach = setTimeout(function () {
+      reattach = 0;
+      if (me && !leaving && (!docked.host.isConnected || (agentButton && !agentButton.isConnected))) render();
+    }, 50);
+  }).observe(document.body, { childList: true });
   fetchMe().then(function (data) {
     if (!data.context) return;
     if (data.user.roles.comment) startAnnotate(data.context);

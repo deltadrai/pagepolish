@@ -5,7 +5,7 @@
 │  Anna: "Make the price table wider."                                    │
 │  Ben:  "+1, and the footer date is wrong."                              │
 ├─────────────────────────────────────────────────────────────────────────┤
-│  pagepolish bar:  2 open threads · [Send to agent]                      │
+│  Comments panel ▸ Agent:  2 open threads · [Send to agent]              │
 └─────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -22,10 +22,21 @@ container and can be read without pagepolish.
 
 ## Comments
 
-Every HTML page the server serves gets the bar and Annotate (a pinned,
-vendored copy of `@reviewjs/annotate`). Users with the `comment` role write
+Every HTML page the server serves gets Annotate (a pinned, vendored copy of
+`@reviewjs/annotate`) and pagepolish's bar. Users with the `comment` role write
 comments on the page. Colleagues see new comments and replies within a few
 seconds. Resolve a thread you do not want sent.
+
+The agent's controls are part of Annotate's interface. Its Comments panel has
+an **Agent** section under the threads: the open threads, **Send to agent**,
+and on a preview the round's status, summary, warnings, diff, **Publish** and
+**Discard**. Annotate's toolbar has an agent button (a sparkle). Its badge
+counts the open threads, pulses while the agent works and shows `!` while a
+preview waits for its warnings to be read; it opens the panel. While the
+agent works, the collapsed **Review** pill carries a dot. Only `edit` users
+see any of it. Someone without the `comment` role, who has no Annotate, gets
+the same content in a small floating card (on a held preview: its warnings
+and **Open the preview anyway**).
 
 Comments are stored in the state repository as
 `comments/<scope>/<page>.json`. The scope says where a discussion lives:
@@ -49,7 +60,7 @@ the background, about once a minute and on shutdown.
    takes you to the preview, `/_pagepolish/preview/<id>/<page>`. The agent's
    answer to each thread is posted as a reply.
 3. **More rounds.** Comment on the preview and press **Send to agent** again.
-4. **Preview.** The bar shows the round's status, the changes (diff) and the
+4. **Preview.** The Agent section shows the round's status, the changes (diff) and the
    history. A round that adds scripts, frames or event handlers, or that the
    reviewer refuses (see the [Security model](security.md)), carries a
    warning. A warning does not stop you; publishing is your decision.
