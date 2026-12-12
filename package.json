@@ -1,6 +1,6 @@
 {
   "name": "pagepolish",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "private": true,
   "description": "Review and polish static sites with an AI agent: reviewers comment on the live page, the agent proposes edits as a git branch.",
   "license": "Apache-2.0",
