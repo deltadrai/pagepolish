@@ -68,11 +68,12 @@ export function stripAnnotate(html) {
   return html.replace(SCRIPT_TAG, (tag, attrs) => (ANNOTATE_SRC.test(attrs) ? '' : tag));
 }
 
-// A response from memory: HTML gets the page rewriting (and is always
-// text/html), anything else goes out as `type`.
-export function sendBuffer(req, res, body, { html, type, cache = 'no-cache' }) {
+// A response from memory: HTML is always text/html and gets the page
+// rewriting unless `bar` is false (the plain route serves pages as they are);
+// anything else goes out as `type`.
+export function sendBuffer(req, res, body, { html, bar = true, type, cache = 'no-cache' }) {
   if (html) {
-    body = Buffer.from(injectBar(stripAnnotate(body.toString('utf8'))));
+    if (bar) body = Buffer.from(injectBar(stripAnnotate(body.toString('utf8'))));
     type = TYPES['.html'];
   }
   res.writeHead(200, { ...BASE_HEADERS, 'Content-Type': type, 'Content-Length': body.length, 'Cache-Control': cache });
@@ -82,8 +83,8 @@ export function sendBuffer(req, res, body, { html, type, cache = 'no-cache' }) {
 // ENOENT (the file vanished since resolveFile, e.g. during a sync) is thrown
 // for the caller to turn into a 404.
 // `headers` go out with a file that is not HTML.
-export async function sendFile(req, res, abs, { html, cache = 'no-cache', headers = {} }) {
-  if (html) return sendBuffer(req, res, await fsp.readFile(abs), { html, cache });
+export async function sendFile(req, res, abs, { html, bar = true, cache = 'no-cache', headers = {} }) {
+  if (html) return sendBuffer(req, res, await fsp.readFile(abs), { html, bar, cache });
   const { size } = await fsp.stat(abs);
   const type = TYPES[path.extname(abs).toLowerCase()] ?? 'application/octet-stream';
   res.writeHead(200, { ...BASE_HEADERS, 'Content-Type': type, 'Content-Length': size, 'Cache-Control': cache, ...headers });

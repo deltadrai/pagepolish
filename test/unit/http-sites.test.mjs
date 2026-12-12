@@ -320,3 +320,32 @@ test('Sites.apply clones new sites, keeps existing ones, forgets removed ones', 
   assert.deepEqual(sites.list(), []);
   assert.equal(fs.existsSync(first.root), false);
 });
+
+test('/_pagepolish/plain/ serves a git site as it is, behind the same login', async (t) => {
+  const { base, browser: newBrowser } = await setup(t);
+  const b = newBrowser();
+  const anon = await b.request('/_pagepolish/plain/sample/');
+  assert.equal(anon.status, 302);
+  assert.equal(anon.headers.get('location'), '/_pagepolish/login?next=%2F_pagepolish%2Fplain%2Fsample%2F');
+
+  const index = await b.follow('/_pagepolish/plain/sample/');
+  assert.equal(index.status, 200);
+  assert.equal(await index.text(), fs.readFileSync(path.join(FIXTURE, 'site', 'index.html'), 'utf8'));
+  const sheet = await b.request(`/_pagepolish/plain${PAGE}`);
+  assert.equal(sheet.headers.get('content-type'), 'text/html; charset=utf-8');
+  const html = await sheet.text();
+  assert.doesNotMatch(html, /_pagepolish\/bar\.js/);
+  assert.match(html, /Stückliste \(Beispiel\)/);
+  const logo = await b.request('/_pagepolish/plain/sample/img/logo.svg');
+  assert.equal(logo.headers.get('content-type'), 'image/svg+xml');
+
+  const noSlash = await b.request('/_pagepolish/plain/sample');
+  assert.equal(noSlash.status, 301);
+  assert.equal(noSlash.headers.get('location'), '/_pagepolish/plain/sample/');
+  for (const bad of ['/_pagepolish/plain/sample/.git/config', '/_pagepolish/plain/sample/%2e%2e/PAGEPOLISH.md', '/_pagepolish/plain/nosuchsite/',
+    '/_pagepolish/plain/', '/_pagepolish/plain/_pagepolish/preview/x/index.html']) {
+    assert.equal((await rawGet(base, bad, { cookie: b.cookie() })).status, 404, bad);
+  }
+  // The live site itself still carries the bar.
+  assert.match(await (await b.request('/sample/')).text(), /_pagepolish\/bar\.js/);
+});
