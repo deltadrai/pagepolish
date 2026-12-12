@@ -31,6 +31,35 @@ export class CommentError extends Error {
 export const isScope = (s) => typeof s === 'string'
   && (s === 'folder' || REVIEW_ID.test(s) || (s.startsWith('live~') && SITE_NAME.test(s.slice(5))));
 
+// A review's own discussion (its preview), not a live site's or the folder's.
+const isReviewScope = (s) => REVIEW_ID.test(s);
+const isLiveScope = (s) => typeof s === 'string' && s.startsWith('live~');
+
+// When a thread was last handed to the agent: pagepolish.sentAt, or for
+// threads sent before that field existed, the last "sent" event.
+function sentAt(comment) {
+  const pp = comment.pagepolish;
+  if (pp?.sentAt) return pp.sentAt;
+  const events = pp?.events ?? [];
+  for (let i = events.length - 1; i >= 0; i--) if (events[i].kind === 'sent') return events[i].at;
+  return null;
+}
+
+// What a person added to a thread since it was last sent: replies by anyone
+// but pagepolish, and whether the comment itself was edited. Null when
+// nothing was added, the thread is resolved, or it was never sent.
+export function followUpOf(comment) {
+  if (!comment.pagepolish?.sentIn || comment.resolved) return null;
+  const since = sentAt(comment);
+  if (!since) return null;
+  const later = (t) => typeof t === 'string' && t > since;
+  const replies = (comment.replies ?? []).filter((r) => r.authorId !== PAGEPOLISH.id && later(r.createdAt));
+  const edited = later(comment.editedAt);
+  if (!replies.length && !edited) return null;
+  const round = Number(comment.pagepolish.sentIn.split('/')[1]) || null;
+  return { since, round, edited, replies: replies.map((r) => r.id) };
+}
+
 const isPage = (p) => typeof p === 'string' && p.length > 0 && p.length <= 1024 && !/[\u0000-\u001f\u007f-\u009f]/.test(p);
 const isObject = (v) => typeof v === 'object' && v !== null && !Array.isArray(v);
 const sha1 = (text) => crypto.createHash('sha1').update(text).digest('hex');
@@ -212,11 +241,43 @@ export class Comments {
 
   // ---- Annotate's requests ----
 
+  // A review's preview shows its own threads and the live threads that were
+  // sent into it (they started the review, and the agent answered them there);
+  // those stay where they live, and writes to them go there (home()).
   list(scope, page) {
     checkScope(scope);
     checkPage(page);
-    const comments = this.#read(scope, page);
+    const comments = [...this.#read(scope, page), ...(isReviewScope(scope) ? this.#carried(scope, page) : [])];
     return { comments, etag: `"${sha1(serialized(comments))}"` };
+  }
+
+  // The live threads of `page` sent into review `id`, in any round.
+  #carried(id, page) {
+    const prefix = `${id}/`;
+    const out = [];
+    for (const scope of this.#liveScopes()) {
+      for (const comment of this.#read(scope, page)) {
+        if (comment.pagepolish?.sentIn?.startsWith(prefix)) out.push(comment);
+      }
+    }
+    return out;
+  }
+
+  #liveScopes() {
+    return this.state.list('comments').filter((s) => isScope(s) && isLiveScope(s));
+  }
+
+  // Where the thread `id` seen in `scope` lives: `scope` itself, or for a
+  // review's preview, the live scope of a thread sent into that review.
+  home(scope, id) {
+    checkScope(scope);
+    if (!isReviewScope(scope) || this.#locate(scope, id)) return scope;
+    const prefix = `${scope}/`;
+    for (const live of this.#liveScopes()) {
+      const found = this.#locate(live, id);
+      if (found && found.list[found.i].pagepolish?.sentIn?.startsWith(prefix)) return live;
+    }
+    return scope;
   }
 
   put(scope, id, body, user) {
@@ -356,10 +417,47 @@ export class Comments {
       byPage.set(found.page, list);
       const comment = list[found.i];
       comment.pagepolish ??= { sentIn: null, events: [] };
+      // The store's own clock: replies are stamped with it, and "added since
+      // the send" compares against it (wall time can lag behind a stamp).
+      const at = this.#stamp(comment.updatedAt);
       comment.pagepolish.sentIn = ref;
-      addEvent(comment, { at: new Date().toISOString(), by: null, kind: 'sent', ref });
+      comment.pagepolish.sentAt = at;
+      addEvent(comment, { at, by: null, kind: 'sent', ref });
     }
     for (const [page, list] of byPage) this.#write(scope, page, list);
+  }
+
+  // What the next round of review `id` takes: its own threads not sent yet,
+  // and every thread already sent into it (its own or carried from the live
+  // page) that someone added to since — with `followUp` saying what is new.
+  reviewThreads(id) {
+    checkScope(id);
+    const out = this.openThreads(id).map((t) => ({ ...t, scope: id, followUp: null }));
+    const prefix = `${id}/`;
+    for (const scope of [id, ...this.#liveScopes()]) {
+      for (const [page, list] of this.#allPages(scope)) {
+        for (const comment of list) {
+          if (!comment.pagepolish?.sentIn?.startsWith(prefix)) continue;
+          const followUp = followUpOf(comment);
+          if (followUp) out.push({ page, comment, scope, followUp });
+        }
+      }
+    }
+    return out;
+  }
+
+  // Undoes a send of round `ref` for one thread: back to `previous` (the
+  // round it was in before, or null for open).
+  restoreSent(scope, id, ref, previous) {
+    const found = this.#locate(scope, id);
+    if (!found) return;
+    const { page, list, i, comment } = found;
+    if (comment.pagepolish?.sentIn !== ref) return;
+    comment.pagepolish.sentIn = previous?.ref ?? null;
+    comment.pagepolish.sentAt = previous?.at ?? null;
+    addEvent(comment, { at: new Date().toISOString(), by: null, kind: 'reopened', ref });
+    list[i] = comment;
+    this.#write(scope, page, list);
   }
 
   // Makes the threads sent in `ref` open again, whatever their scope.
@@ -370,6 +468,7 @@ export class Comments {
         for (const comment of list) {
           if (comment.pagepolish?.sentIn !== ref) continue;
           comment.pagepolish.sentIn = null;
+          comment.pagepolish.sentAt = null;
           addEvent(comment, { at: new Date().toISOString(), by: null, kind: 'reopened', ref });
           changed = true;
         }

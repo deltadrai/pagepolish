@@ -101,7 +101,7 @@ export class Reviews {
       notice: review.notice,
       createdAt: review.createdAt,
       updatedAt: review.updatedAt,
-      rounds: review.rounds.map((r) => ({ ...r })),
+      rounds: review.rounds.map(({ scopes, previous, ...r }) => ({ ...r })),
     };
   }
 
@@ -141,8 +141,12 @@ export class Reviews {
     return { ...review, worktree: this.#worktree(site, review) };
   }
 
-  #scopeOf(review, n) {
-    return n === 1 ? `live~${review.site}` : review.id;
+  // Where thread `id` of round `n` lives. Rounds record it per thread (a
+  // later round can take threads carried over from the live page); rounds
+  // from before that: round 1 the live site, later rounds the review.
+  #scopeOf(review, n, id) {
+    const round = review.rounds[n - 1];
+    return round?.scopes?.[id] ?? (n === 1 ? `live~${review.site}` : review.id);
   }
 
   // ---- warnings the visitor has not acknowledged ----
@@ -212,7 +216,8 @@ export class Reviews {
     const site = this.sites.get(siteName);
     if (!site) throw new ReviewError(404, 'Unknown site');
     return this.#siteLock(siteName, async () => {
-      const threads = this.comments.openThreads(`live~${siteName}`);
+      const scope = `live~${siteName}`;
+      const threads = this.comments.openThreads(scope).map((t) => ({ ...t, scope, followUp: null }));
       if (!threads.length) throw new ReviewError(409, 'There are no open threads to send');
       // A review starts from what the remote has now, not from the last poll.
       try {
@@ -240,7 +245,9 @@ export class Reviews {
     this.#mustEdit(user);
     const review = this.#visible(user, id);
     this.#mustBeIdle(review);
-    const threads = this.comments.openThreads(id);
+    // Its own new threads, and threads already sent (also the live page's that
+    // started it) that someone has added to since.
+    const threads = this.comments.reviewThreads(id);
     if (!threads.length) throw new ReviewError(409, 'There are no open threads to send');
     this.#startRound(review, threads);
     return this.view(review);
@@ -252,9 +259,14 @@ export class Reviews {
     const n = review.rounds.length + 1;
     const round = {
       n, status: 'running', threads: threads.map((t) => t.comment.id), pages: [...new Set(threads.map((t) => t.page))].sort(),
+      // Per thread: where it lives, and the round it was in before (a follow-up), to go back to if this round fails.
+      scopes: Object.fromEntries(threads.map((t) => [t.comment.id, t.scope])),
+      previous: Object.fromEntries(threads.filter((t) => t.followUp).map((t) => [t.comment.id, { ref: t.comment.pagepolish.sentIn, at: t.followUp.since }])),
       files: [], summary: '', warnings: [], commit: null, startedAt: now(), finishedAt: null, error: null,
     };
-    this.comments.markSent(this.#scopeOf(review, n), round.threads, `${review.id}/${n}`);
+    const byScope = new Map();
+    for (const t of threads) byScope.set(t.scope, [...(byScope.get(t.scope) ?? []), t.comment.id]);
+    for (const [scope, ids] of byScope) this.comments.markSent(scope, ids, `${review.id}/${n}`);
     review.rounds.push(round);
     review.running = true;
     review.queued = true;
@@ -294,7 +306,12 @@ export class Reviews {
     const abandon = async (status, error) => {
       round.status = status;
       round.error = error;
-      this.comments.reopen(ref);
+      // Threads sent for the first time open again; follow-ups go back to the round they were in.
+      if (round.scopes) {
+        for (const id of round.threads) this.comments.restoreSent(this.#scopeOf(review, round.n, id), id, ref, round.previous?.[id] ?? null);
+      } else {
+        this.comments.reopen(ref);
+      }
       if (dir) await G.discardChanges(dir).catch((e) => this.log(`cannot reset ${dir}: ${e.message}`));
     };
     review.queued = false;
@@ -315,7 +332,7 @@ export class Reviews {
       const prompt = buildPrompt({
         target: { kind: 'site', name: site.name },
         round: round.n,
-        threads: threads.map(({ page, comment }) => ({ id: comment.id, page, comment })),
+        threads: threads.map(({ page, comment, followUp }) => ({ id: comment.id, page, comment, followUp })),
         siteRules: await this.#siteRules(site),
         // Also when the session is resumed: whether session/load works is only known later.
         earlierSummaries: review.rounds.slice(0, round.n - 1).map((r) => r.summary),
@@ -403,10 +420,9 @@ export class Reviews {
   // keep to one section per thread.
   #answer(review, round, text) {
     const replies = parseReplies(text, round.threads);
-    const scope = this.#scopeOf(review, round.n);
     for (const id of round.threads) {
       const reply = replies ? replies.get(id) : text.trim();
-      if (reply) this.comments.answer(scope, id, reply, { resolve: false });
+      if (reply) this.comments.answer(this.#scopeOf(review, round.n, id), id, reply, { resolve: false });
     }
   }
 
@@ -460,15 +476,17 @@ export class Reviews {
   // Every thread a round of the review answered (failed and rejected rounds'
   // threads were reopened) gets `reply` and is resolved.
   #resolveThreads(review, reply) {
+    // A thread sent in several rounds is resolved once, where it lives.
+    const done = new Map();
     for (const round of review.rounds) {
       if (round.status !== 'ready' && round.status !== 'partial' && round.status !== 'no-changes') continue;
-      const scope = this.#scopeOf(review, round.n);
-      for (const thread of round.threads) {
-        try {
-          this.comments.answer(scope, thread, reply, { resolve: true });
-        } catch (error) {
-          this.log(`cannot resolve ${scope}/${thread}: ${error.message}`);
-        }
+      for (const thread of round.threads) done.set(thread, this.#scopeOf(review, round.n, thread));
+    }
+    for (const [thread, scope] of done) {
+      try {
+        this.comments.answer(scope, thread, reply, { resolve: true });
+      } catch (error) {
+        this.log(`cannot resolve ${scope}/${thread}: ${error.message}`);
       }
     }
   }

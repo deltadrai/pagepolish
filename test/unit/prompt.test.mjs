@@ -105,3 +105,50 @@ test('parseReplies: exact ids, trailing spaces, other headings stay in the secti
   assert.deepEqual([...parseReplies('## c1\n', ['c1'])], [['c1', '']]);
   assert.deepEqual([...parseReplies('anything', [])], []);
 });
+
+test('a follow-up thread: the earlier request is context only, the new reply is what to apply', () => {
+  const thread = {
+    ...highlight,
+    replies: [
+      { id: 'r1', author: 'Ben', authorId: 'ben', text: 'Agreed', createdAt: '2026-12-11T10:00:00Z' },
+      { id: 'a1', author: 'pagepolish', authorId: 'pagepolish', text: 'Renamed Sum to Total.', createdAt: '2026-12-11T10:05:00Z' },
+      { id: 'r2', author: 'Anna', authorId: 'anna', text: 'Now make it bold', createdAt: '2026-12-11T10:07:00Z' },
+    ],
+  };
+  const text = buildPrompt({
+    target: { kind: 'site', name: 'sample' },
+    round: 2,
+    threads: [{ id: 'c1', page: 'index.html', comment: thread, followUp: { since: '2026-12-11T10:02:00Z', round: 1, edited: false, replies: ['r2'] } }],
+  });
+  assert.match(text, /Threads marked "Follow-up" were handled in an earlier round/);
+  assert.match(text, /Follow-up: you handled this thread in round 1/);
+  const handled = text.indexOf('Already handled (context only, do not apply again):');
+  const fresh = text.indexOf('New since then (apply this):');
+  assert.ok(handled > 0 && fresh > handled);
+  const before = text.slice(handled, fresh);
+  const after = text.slice(fresh, text.indexOf('## Your answer'));
+  assert.match(before, /Make this "Total" please/);
+  assert.match(before, /Reply by Ben:\n<<<\nAgreed\n>>>/);
+  assert.match(before, /Your earlier answer:\n<<<\nRenamed Sum to Total\.\n>>>/);
+  assert.doesNotMatch(before, /Now make it bold/);
+  assert.match(after, /Reply by Anna:\n<<<\nNow make it bold\n>>>/);
+  assert.doesNotMatch(after, /Make this "Total"|Agreed|Renamed/);
+});
+
+test('a follow-up whose comment was edited: the new text is the new part', () => {
+  const text = buildPrompt({
+    target: { kind: 'site', name: 'sample' },
+    round: 3,
+    threads: [{ id: 'c2', page: 'p.html', comment: { ...pin, text: 'Use the blue logo' }, followUp: { since: 't', round: 2, edited: true, replies: [] } }],
+  });
+  const fresh = text.indexOf('New since then (apply this):');
+  assert.match(text.slice(0, fresh), /Comment: \(changed since; its new text is below\)/);
+  assert.match(text.slice(fresh), /The comment now reads:\n<<<\nUse the blue logo\n>>>/);
+});
+
+test('a thread open again after a discarded review: earlier answers say so', () => {
+  const thread = { ...pin, replies: [{ id: 'a1', author: 'pagepolish', authorId: 'pagepolish', text: 'Did it.', createdAt: 'x' }] };
+  const text = buildPrompt({ target: { kind: 'site', name: 'sample' }, round: 1, threads: [{ id: 'c2', page: 'p.html', comment: thread }] });
+  assert.match(text, /Your earlier answer \(that change was not published\):\n<<<\nDid it\.\n>>>/);
+  assert.doesNotMatch(text, /Follow-up/);
+});

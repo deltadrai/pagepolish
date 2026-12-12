@@ -301,8 +301,11 @@ export function createHandler(ctx) {
     if (status) return json(res, status, { error: status === 400 ? 'Bad path' : 'Not found' });
     const body = { user: { id: user.id, name: user.name, roles: user.roles }, token: user.token, context };
     if (context) {
-      // What Send to agent would send: a site's threads on all its pages, a folder page's own.
-      const open = user.roles.edit ? ctx.comments.openThreads(context.scope) : [];
+      // What Send to agent would send: a site's threads on all its pages, a
+      // folder page's own, and on a preview the review's next round (its new
+      // threads and the follow-ups on threads already sent into it).
+      const pending = context.kind === 'preview' ? (scope) => ctx.comments.reviewThreads(scope) : (scope) => ctx.comments.openThreads(scope);
+      const open = user.roles.edit ? pending(context.scope) : [];
       context.openThreads = (context.kind === 'folder' ? open.filter((t) => t.page === context.page) : open).length;
       if (context.kind === 'folder') body.folderEdit = folderEditOf(context.page);
       else body.reviews = reviewsFor(user, context);

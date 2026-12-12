@@ -45,6 +45,10 @@
 // status (open, in_progress, resolved, wont_fix; `resolved` follows it),
 // visibility, assignee and more; history entries are { at, by, kind } (not
 // `what`), with our own kinds sent, reopened and answered added.
+//
+// A review's preview (reviewId = the review id) also lists the live threads
+// sent into the review, so the comments that started it stay in view with the
+// agent's answers; a write to one of them goes to its live scope.
 import { CommentError, isScope } from './comments.mjs';
 import { BASE_HEADERS } from './serve.mjs';
 import { bearerMatches } from './session.mjs';
@@ -130,7 +134,10 @@ function session({ user }) {
 async function write(req, ctx, method, [, id, tail, rid]) {
   const text = method === 'DELETE' ? '' : await readBody(req);
   return idempotent(req, ctx, `${method} ${req.url}\n${text}`, () => {
-    const { user, comments, scope } = ctx;
+    const { user, comments } = ctx;
+    // On a review's preview, a thread carried over from the live page is
+    // written where it lives.
+    const scope = comments.home(ctx.scope, id);
     if (method === 'PUT') {
       const { status, comment } = comments.put(scope, id, parseJson(text), user);
       return { status, body: status === 409 ? { error: 'stale', comment: wire(comment) } : { comment: wire(comment) } };
@@ -167,7 +174,7 @@ async function answer(req, ctx) {
   const method = req.method;
   if (![allowed].flat().includes(method)) return fail(405, 'method_not_allowed');
   if (sub[0] === 'session') return session(ctx);
-  if (method === 'GET') return sub.length === 1 ? list(req, ctx) : { status: 200, body: { events: comments.activity(scope, sub[1]) } };
+  if (method === 'GET') return sub.length === 1 ? list(req, ctx) : { status: 200, body: { events: comments.activity(comments.home(scope, sub[1]), sub[1]) } };
   return write(req, ctx, method, sub);
 }
 

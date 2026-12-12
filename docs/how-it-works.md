@@ -59,8 +59,17 @@ the background, about once a minute and on shutdown.
 2. **Round.** The agent edits a throwaway copy of the site folder. The server
    commits the allowed changes, pushes `review/<id>` to the site's remote and
    takes you to the preview, `/_pagepolish/preview/<id>/<page>`. The agent's
-   answer to each thread is posted as a reply.
+   answer to each thread is posted as a reply. The preview shows the threads
+   that started the review, with those answers. They are not copied: they
+   stay on the live page, and a reply or a resolve on the preview goes there.
 3. **More rounds.** Comment on the preview and press **Send to polisher** again.
+   A round takes the preview's new threads, and every thread already sent
+   that someone has added to since: a reply, or an edited comment. The agent
+   gets such a follow-up with the earlier request marked as done and only
+   the addition to apply, so nothing is applied twice. A thread nobody added
+   to is not sent again. While the review is open, its threads belong to it:
+   **Send to polisher** on the live page does not take them. If a round
+   fails, its follow-ups go back to the round they were in.
 4. **Preview.** The Polisher section shows the round's status, the changes (diff) and the
    history. A round that adds scripts, frames or event handlers, or that the
    reviewer refuses (see the [Security model](security.md)), carries a
