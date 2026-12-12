@@ -603,3 +603,110 @@ test('HTTP: a warned round is held while it is being committed', async (t) => {
   }
   assert.match((await roundDone(reviews, id)).rounds[0].commit, /^[0-9a-f]{40}$/);
 });
+
+// ---- the live threads that started a review, on its preview (v0.2.2) ----
+
+const reply = (app, scope, threadId, id, text, user = anna) => app.comments.addReply(app.comments.home(scope, threadId), threadId, { id, text }, user);
+
+test('the preview carries the live threads that started it; only a new reply sends one again, and only the reply as new', async (t) => {
+  const { app, reviews, fake } = await setup(t, { steps: [{ local: [SHEET, EDITED] }, say('## t1\nAus "Drittens" wurde "Zweitens".\n## t2\nDanke.')] });
+  const { id } = await reviews.sendSite(anna, 'sample');
+  assert.equal((await roundDone(reviews, id)).rounds[0].status, 'ready');
+
+  // The preview lists them, with the answers, though they live on the live page.
+  const onPreview = commentsOf(app, id);
+  assert.deepEqual(Object.keys(onPreview).toSorted(), ['t1', 't2']);
+  assert.equal(onPreview.t1.replies.at(-1).text, 'Aus "Drittens" wurde "Zweitens".');
+  assert.equal(app.comments.home(id, 't1'), 'live~sample');
+  assert.equal(app.comments.home(id, 'new-on-preview'), id);
+  assert.deepEqual(app.comments.list(id, SHEET).comments.length, 2);
+
+  // Nothing new: nothing to send, and the live page cannot take them either.
+  assert.deepEqual(app.comments.reviewThreads(id), []);
+  assert.throws(() => reviews.sendReview(anna, id), (e) => e.status === 409);
+  await assert.rejects(reviews.sendSite(anna, 'sample'), (e) => e.status === 409);
+
+  // A reply on the preview goes to the live thread and makes it a follow-up.
+  reply(app, id, 't1', 'r9', 'Und bitte fett.');
+  assert.equal(commentsOf(app, 'live~sample').t1.replies.at(-1).text, 'Und bitte fett.');
+  const [next] = app.comments.reviewThreads(id);
+  assert.equal(app.comments.reviewThreads(id).length, 1);
+  assert.equal(next.comment.id, 't1');
+  assert.equal(next.scope, 'live~sample');
+  assert.deepEqual({ round: next.followUp.round, replies: next.followUp.replies, edited: next.followUp.edited }, { round: 1, replies: ['r9'], edited: false });
+
+  fake.setScript([{ local: [SHEET, EDITED.replace('Zweitens', '<b>Zweitens</b>')] }, say('## t1\nJetzt fett.')]);
+  reviews.sendReview(anna, id);
+  const view = await roundDone(reviews, id);
+  assert.equal(view.rounds[1].status, 'ready', view.rounds[1].error);
+  assert.deepEqual(view.rounds[1].threads, ['t1']);
+
+  // The prompt: the original request only as context, the reply as the thing to do; t2 not at all.
+  const prompt = fake.events().filter((e) => e.event === 'prompt')[1].text;
+  const handled = prompt.indexOf('Already handled (context only, do not apply again):');
+  const fresh = prompt.indexOf('New since then (apply this):');
+  assert.ok(handled > 0 && fresh > handled, 'both parts, in order');
+  assert.match(prompt, /Follow-up: you handled this thread in round 1/);
+  const original = prompt.indexOf('Drittens ist falsch');
+  assert.ok(original > handled && original < fresh, 'the original comment is context');
+  assert.equal(prompt.lastIndexOf('Drittens ist falsch'), original, 'and appears once');
+  assert.ok(prompt.indexOf('Your earlier answer:') > handled && prompt.indexOf('Your earlier answer:') < fresh);
+  assert.ok(prompt.indexOf('Und bitte fett.') > fresh, 'the reply is the new part');
+  assert.doesNotMatch(prompt, /### Thread t2/);
+
+  const live = commentsOf(app, 'live~sample');
+  assert.equal(live.t1.pagepolish.sentIn, `${id}/2`);
+  assert.equal(live.t1.replies.at(-1).text, 'Jetzt fett.');
+  assert.equal(live.t2.pagepolish.sentIn, `${id}/1`);
+  assert.throws(() => reviews.sendReview(anna, id), (e) => e.status === 409, 'answered: nothing new again');
+
+  // Publish resolves each thread once, where it lives.
+  reviews.publish(anna, id);
+  assert.equal((await roundDone(reviews, id)).status, 'accepted');
+  for (const c of Object.values(commentsOf(app, 'live~sample'))) {
+    assert.equal(c.resolved, true);
+    assert.equal(c.replies.filter((r) => r.text === 'Published.').length, 1, c.id);
+  }
+});
+
+test('a failed follow-up round puts the thread back into the round it was in', async (t) => {
+  const { app, reviews, fake } = await setup(t, { steps: [{ local: [SHEET, EDITED] }, say('## t1\nx\n## t2\ny')] });
+  const { id } = await reviews.sendSite(anna, 'sample');
+  await roundDone(reviews, id);
+  reply(app, id, 't1', 'r9', 'Noch eine Kleinigkeit.');
+  fake.setScript([{ local: [SHEET, EDITED] }, { local: ['.htaccess', 'Deny from all'] }, say('## t1\nz')]);
+  reviews.sendReview(anna, id);
+  const view = await roundDone(reviews, id);
+  assert.equal(view.rounds[1].status, 'rejected');
+  const live = commentsOf(app, 'live~sample');
+  assert.equal(live.t1.pagepolish.sentIn, `${id}/1`, 'back in round 1, not open on the live page');
+  assert.deepEqual(app.comments.openThreads('live~sample'), []);
+  assert.deepEqual(app.comments.reviewThreads(id).map((x) => x.comment.id), ['t1'], 'still waiting for the next round');
+
+  // Discard opens both on the live page again.
+  await reviews.discard(anna, id);
+  assert.deepEqual(app.comments.openThreads('live~sample').map((x) => x.comment.id).toSorted(), ['t1', 't2']);
+});
+
+test('over the wire: the preview lists the carried threads and a reply there lands on the live thread', async (t) => {
+  const { app, reviews } = await setup(t, { steps: [{ local: [SHEET, EDITED] }, say('## t1\nx\n## t2\ny')] });
+  const { id } = await reviews.sendSite(anna, 'sample');
+  await roundDone(reviews, id);
+  app.provider.setUser({ sub: 'lea', name: 'Lea', email: 'lea@example.com', groups: ['pages', 'leads'] });
+  const b = app.browser();
+  assert.equal((await b.follow('/sample/')).status, 200);
+  const { token } = JSON.parse(Buffer.from(b.jar.get('pagepolish_session').split('.')[0], 'base64url').toString('utf8'));
+  const base = `/_pagepolish/api/v1/annotate/reviews/${id}`;
+  const headers = { Authorization: `Bearer ${token}`, cookie: b.cookie() };
+  const listed = await fetch(new URL(`${base}/comments?page=${encodeURIComponent(SHEET)}`, app.base), { headers });
+  assert.equal(listed.status, 200);
+  assert.deepEqual((await listed.json()).comments.map((c) => c.id).toSorted(), ['t1', 't2']);
+  const posted = await fetch(new URL(`${base}/comments/t1/replies`, app.base), {
+    method: 'POST', headers: { ...headers, Origin: app.env.origin, 'Content-Type': 'application/json', 'Idempotency-Key': 'k1' },
+    body: JSON.stringify({ id: 'r1', text: 'Vom Preview aus.' }),
+  });
+  assert.equal(posted.status, 200);
+  assert.equal((await posted.json()).comment.replies.at(-1).text, 'Vom Preview aus.');
+  assert.equal(commentsOf(app, 'live~sample').t1.replies.at(-1).text, 'Vom Preview aus.');
+  assert.equal(app.comments.list(id, SHEET).comments.filter((c) => c.id === 't1').length, 1, 'never stored twice');
+});

@@ -298,6 +298,8 @@ async function gitReview(anna, ben) {
   await press(anna, 'send');
   const id = await until(async () => reviewIdOf(anna.page.url()), 20_000);
   check(Boolean(id) && anna.page.url() === BASE + previewOf(id, SHEET_URL), 'Send to agent takes anna to the preview of the page');
+  await openPanel(anna);
+  check(await shows(anna, WISH_A), 'the preview shows the live comment that started the review');
   check(await barShows(anna, '.status', /^Runde 1: Vorschau bereit$/, 150_000), 'round 1 ends: the bar says "Runde 1: Vorschau bereit"');
   check(await until(async () => (await anna.page.locator('main h1').innerText()) === 'Stückliste (geprüft)', 20_000), 'the preview shows the edit');
 
