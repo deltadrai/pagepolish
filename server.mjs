@@ -100,8 +100,9 @@ const agent = makeAgentRunner({
 });
 const reviewer = makeChangeReviewer({ agent, settings: () => settings });
 const comments = new Comments(state);
-const reviews = new Reviews({ sites, state, comments, agent, reviewer });
+const reviews = new Reviews({ sites, state, comments, agent, reviewer, settings: () => settings });
 await reviews.recover();
+await reviews.housekeep();
 const folderEdits = new FolderEdits({
   webdav: () => webdav, comments, agent, reviewer, state, settings: () => settings, stagingDir: path.join(serverDir, 'staging'), log,
 });
@@ -137,6 +138,8 @@ async function poll() {
       }
     }
     await sites.syncAll();
+    // Leftover review branches, idle and expired reviews.
+    await reviews.housekeep();
   } catch (error) {
     log(`poll failed: ${error.message}`);
   } finally {

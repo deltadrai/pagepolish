@@ -224,6 +224,14 @@ export function pushReviewBranch(site, review) {
   return withLock(site, () => git(['push', '--force-with-lease', 'origin', `${review.branch}:${review.branch}`], site.repoDir));
 }
 
+// The commit `branch` points at on origin, or null when origin has no such branch.
+export function remoteHead(site, branch) {
+  return withLock(site, async () => {
+    const out = await git(['ls-remote', '--heads', 'origin', `refs/heads/${branch}`], site.repoDir);
+    return out.trim().split(/\s+/)[0] || null;
+  });
+}
+
 // Removes the review's branch from origin once it is published or discarded.
 export function deleteReviewBranch(site, review) {
   return withLock(site, () => git(['push', 'origin', '--delete', review.branch], site.repoDir));

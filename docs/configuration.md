@@ -62,6 +62,8 @@ in force. At start the server needs a valid file.
 | `[review]` `policy` | empty | your own text for the reviewer, at most 4000 characters |
 | `[review]` `folder` | `"refuse"` | `"refuse"`: a refusal stops the folder edit; `"warn"`: the edit is written anyway and the Polisher section warns; `"off"`: the reviewer is not asked |
 | `[review]` `time_limit` | `300` | seconds for the reviewer |
+| `[review]` `stale_days` | `14` | an open review with no round and no comment activity for this many days is marked idle in the Polisher section |
+| `[review]` `expire_days` | `0` (never) | an open review idle this many days is discarded automatically (its threads open again, its branch is deleted); must be greater than `stale_days` |
 
 ## The data volume
 
