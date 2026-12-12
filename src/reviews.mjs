@@ -26,6 +26,8 @@ const ID = /^[a-f0-9]{10}$/;
 const RULES_FILES = ['PAGEPOLISH.md', 'PAGES.md'];
 const SUMMARY_MAX = 8000;
 const now = () => new Date().toISOString();
+const DAY = 24 * 60 * 60 * 1000;
+const PAGEPOLISH = { id: 'pagepolish', name: 'pagepolish' };
 const clip = (s, n) => (s.length > n ? `${s.slice(0, n)}…` : s);
 const listed = (rels) => (rels.length > 5 ? `${rels.slice(0, 5).join(', ')}, …` : rels.join(', '));
 
@@ -35,10 +37,13 @@ const authorName = (name) => String(name ?? '').replace(/[<>\r\n]/g, '').trim() 
 
 export class Reviews {
   #reviews = null; // id -> record, loaded on first use
+  #idleSince = new Map(); // id -> ISO time of an open review's last activity (housekeep())
   #locks = new Map(); // site name -> tail of its send chain
   #active = new Set(); // rounds and publishes in flight
 
-  constructor({ sites, state, comments, agent, reviewer, log = (m) => console.error(`[reviews] ${m}`) }) {
+  constructor({ sites, state, comments, agent, reviewer, settings = () => null, clock = () => Date.now(), log = (m) => console.error(`[reviews] ${m}`) }) {
+    this.settings = settings;
+    this.clock = clock;
     this.sites = sites;
     this.state = state;
     this.comments = comments;
@@ -101,8 +106,24 @@ export class Reviews {
       notice: review.notice,
       createdAt: review.createdAt,
       updatedAt: review.updatedAt,
+      ...this.#idle(review),
       rounds: review.rounds.map(({ scopes, previous, ...r }) => ({ ...r })),
     };
+  }
+
+  #limits() {
+    const review = this.settings()?.review;
+    return { staleDays: review?.staleDays ?? 14, expireDays: review?.expireDays ?? 0 };
+  }
+
+  // An open review's idleness: whole days since anything happened to it or
+  // its discussion, whether that counts as stale, and when it expires.
+  #idle(review) {
+    if (review.status !== 'open') return { idleDays: 0, stale: false, expiresInDays: null };
+    const since = this.#idleSince.get(review.id) ?? review.updatedAt;
+    const idleDays = Math.max(0, Math.floor((this.clock() - Date.parse(since)) / DAY));
+    const { staleDays, expireDays } = this.#limits();
+    return { idleDays, stale: idleDays >= staleDays, expiresInDays: expireDays ? Math.max(0, expireDays - idleDays) : null };
   }
 
   // The folder the preview of an open review serves, or null.
@@ -276,6 +297,14 @@ export class Reviews {
     this.#track(this.agent.exclusive(() => this.#round(review, round, threads)), `round ${n} of ${review.id}`);
   }
 
+  // A round that did not finish: threads sent for the first time open again,
+  // follow-ups go back to the round they were in.
+  #undoSend(review, round) {
+    const ref = `${review.id}/${round.n}`;
+    if (!round.scopes) return this.comments.reopen(ref);
+    for (const id of round.threads) this.comments.restoreSent(this.#scopeOf(review, round.n, id), id, ref, round.previous?.[id] ?? null);
+  }
+
   #track(promise, what) {
     const job = promise
       .catch((error) => this.log(`${what} failed: ${error.stack ?? error}`))
@@ -306,12 +335,7 @@ export class Reviews {
     const abandon = async (status, error) => {
       round.status = status;
       round.error = error;
-      // Threads sent for the first time open again; follow-ups go back to the round they were in.
-      if (round.scopes) {
-        for (const id of round.threads) this.comments.restoreSent(this.#scopeOf(review, round.n, id), id, ref, round.previous?.[id] ?? null);
-      } else {
-        this.comments.reopen(ref);
-      }
+      this.#undoSend(review, round);
       if (dir) await G.discardChanges(dir).catch((e) => this.log(`cannot reset ${dir}: ${e.message}`));
     };
     review.queued = false;
@@ -452,11 +476,11 @@ export class Reviews {
       if (result.mirror) {
         // publishReview moved the live clone already; this also re-locates the site folder.
         await this.sites.sync(review.site).catch(() => {});
-        if (review.staged) {
-          await G.deleteReviewBranch(site, review).catch((e) => this.log(`deleting ${review.branch} after publishing failed: ${e.message}`));
-        }
+        if (review.staged) await this.#deleteBranch(site, review, 'publishing');
+        else review.tidied = now();
       } else {
         review.notice = `Pushed as branch ${result.pushed}; merge it there to publish.`;
+        review.keptBranch = true; // the result: a human merges it, housekeeping leaves it alone
       }
       await G.removeWorktree(site, this.#gitReview(site, review));
       this.#resolveThreads(review, result.mirror ? 'Published.' : `Pushed as branch ${result.pushed}.`);
@@ -495,18 +519,91 @@ export class Reviews {
     this.#mustEdit(user);
     const review = this.#visible(user, id);
     this.#mustBeIdle(review);
+    await this.#discard(review, { id: user.id, name: user.name });
+    return this.view(review);
+  }
+
+  async #discard(review, by, notice = null) {
     for (const round of review.rounds) this.comments.reopen(`${review.id}/${round.n}`);
     review.status = 'discarded';
-    review.discardedBy = { id: user.id, name: user.name };
+    review.discardedBy = by;
+    if (notice) review.notice = notice;
     this.#save(review);
     const site = this.sites.get(review.site);
     if (site) {
-      if (review.staged) {
-        await G.deleteReviewBranch(site, review).catch((e) => this.log(`deleting ${review.branch} after discarding failed: ${e.message}`));
+      if (review.staged) await this.#deleteBranch(site, review, 'discarding');
+      else {
+        review.tidied = now();
+        this.#save(review);
       }
       await G.removeWorktree(site, this.#gitReview(site, review));
     }
-    return this.view(review);
+  }
+
+  // Deletes the review's branch on origin; on failure, housekeep() tries again.
+  async #deleteBranch(site, review, after) {
+    try {
+      await G.deleteReviewBranch(site, review);
+      review.tidied = now();
+      this.#save(review);
+    } catch (error) {
+      this.log(`deleting ${review.branch} after ${after} failed (housekeeping tries again): ${error.message}`);
+    }
+  }
+
+  // ---- housekeeping (at start and with every poll) ----
+
+  // Closed reviews: the branch left on origin by a failed delete is removed,
+  // and a leftover worktree with it. Only a branch still at the commit this
+  // server pushed is deleted: one that moved on is someone else's now, and a
+  // branch that is a publish's result (publish = "branch") is never touched.
+  // Open reviews: their idleness is brought up to date, and with
+  // [review] expire_days one idle that long is discarded.
+  async housekeep() {
+    for (const review of [...this.#all().values()]) {
+      try {
+        if (review.status === 'open') await this.#watchIdle(review);
+        else await this.#tidy(review);
+      } catch (error) {
+        this.log(`housekeeping ${review.id}: ${error.message}`);
+      }
+    }
+  }
+
+  async #tidy(review) {
+    if (review.tidied) return;
+    const site = this.sites.get(review.site);
+    if (!site) return; // the site is gone from the settings: nothing to reach
+    // Reviews published as a branch before keptBranch existed say so in their notice.
+    if (review.keptBranch || (review.status === 'accepted' && /^Pushed as branch /.test(review.notice ?? ''))) {
+      review.tidied = now();
+      this.#save(review);
+      return;
+    }
+    if (fs.existsSync(this.#worktree(site, review))) await G.removeWorktree(site, this.#gitReview(site, review));
+    if (review.staged) {
+      const head = await G.remoteHead(site, review.branch);
+      if (head && head === review.staged.commit) {
+        await G.deleteReviewBranch(site, review);
+        this.log(`housekeeping: deleted ${review.branch} of the ${review.status} review ${review.id}`);
+      } else if (head) {
+        this.log(`housekeeping: left ${review.branch} of ${review.id}: it moved on to ${head.slice(0, 12)} after this server pushed it`);
+      }
+    }
+    review.tidied = now();
+    this.#save(review);
+  }
+
+  async #watchIdle(review) {
+    const activity = this.comments.lastActivity(review.id);
+    const since = [review.updatedAt, activity].filter(Boolean).sort().at(-1);
+    this.#idleSince.set(review.id, since);
+    const { expireDays } = this.#limits();
+    const { idleDays } = this.#idle(review);
+    if (!expireDays || idleDays < expireDays) return;
+    if (review.running || review.queued || review.publishing) return;
+    this.log(`housekeeping: discarding ${review.id} of ${review.site}, idle for ${idleDays} days`);
+    await this.#discard(review, PAGEPOLISH, `Discarded automatically after ${idleDays} idle days.`);
   }
 
   async diff(user, id) {
@@ -546,7 +643,7 @@ export class Reviews {
       if (review.running) {
         for (const round of review.rounds.filter((r) => r.status === 'running')) {
           Object.assign(round, { status: 'failed', error: 'server restarted during the round', finishedAt: now() });
-          this.comments.reopen(`${review.id}/${round.n}`);
+          this.#undoSend(review, round);
         }
         review.running = false;
         review.queued = false;

@@ -574,6 +574,12 @@ async function polisherWorking() {
   await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
   const idle = await until(async () => { const m = await marks(); return m.state == null && !m.launch ? m : null; });
   check(Boolean(idle) && idle.pulse === 'none' && idle.busy === 'false', 'polisher working: done, nothing pulses');
+  // An idle review says so, with when it is discarded by itself.
+  me = onPreview('ready', [{ n: 1, status: 'ready', files: [], summary: 'Nichts.', warnings: [], commit: null, error: null }]);
+  Object.assign(me.reviews[0], { stale: true, idleDays: 15, expiresInDays: 5 });
+  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+  check(await barShows({ page }, '.idle', /^Idle for 15 days: publish, send another round or discard\. It is discarded automatically in 5 days\.$/),
+    'idle review: the section says how long and when it goes');
   await context.close();
 }
 

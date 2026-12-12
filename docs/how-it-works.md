@@ -85,6 +85,22 @@ The default branch is polled. Commits pushed by other means show up within
 Site rules for the agent go in `PAGEPOLISH.md` (or `PAGES.md`) at the root of
 the repository, on the default branch.
 
+### Review branches and idle reviews
+
+`review/<id>` exists on the site's remote from the first round with changes
+on. Publishing deletes it, and so does discarding. With `publish = "branch"`
+it is the result a human merges, and pagepolish leaves it alone. If a delete
+fails (the git host is not reachable), housekeeping deletes it later. It runs
+at start and with every poll, and only deletes a branch still at the commit
+pagepolish pushed, never one somebody pushed on to.
+
+An open review that nobody has touched (no round, no comment on its preview
+or on its threads) for `[review] stale_days` (14) is marked idle in the
+Polisher section, so that someone publishes, continues or discards it. With
+`[review] expire_days` set, one idle that long is discarded automatically:
+its threads open again and its branch is deleted. That setting is off by
+default, because discarding throws the agent's work away.
+
 ## Folder pages
 
 Files in the WebDAV folder are served at `/` (`/offer.html`,

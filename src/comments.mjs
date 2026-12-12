@@ -427,6 +427,23 @@ export class Comments {
     for (const [page, list] of byPage) this.#write(scope, page, list);
   }
 
+  // The latest change to the discussion of review `id` (its own threads and
+  // the live threads sent into it), as an ISO time, or null.
+  lastActivity(id) {
+    checkScope(id);
+    const prefix = `${id}/`;
+    let last = null;
+    for (const scope of [id, ...this.#liveScopes()]) {
+      for (const [, list] of this.#allPages(scope)) {
+        for (const comment of list) {
+          if (scope !== id && !comment.pagepolish?.sentIn?.startsWith(prefix)) continue;
+          if (typeof comment.updatedAt === 'string' && (!last || comment.updatedAt > last)) last = comment.updatedAt;
+        }
+      }
+    }
+    return last;
+  }
+
   // What the next round of review `id` takes: its own threads not sent yet,
   // and every thread already sent into it (its own or carried from the live
   // page) that someone added to since — with `followUp` saying what is new.

@@ -29,14 +29,14 @@ const allow = { review: async () => ({ verdict: 'allow', reason: '', error: null
 
 // The app with a Reviews over a fake agent (or `agent`), and two open threads
 // on the sheet of live~sample.
-async function setup(t, { steps = [], reviewer = allow, unsafeSameUser = true, agent, timeLimit } = {}) {
+async function setup(t, { steps = [], reviewer = allow, unsafeSameUser = true, agent, timeLimit, settings, clock } = {}) {
   const fake = fakeAgent(steps, { timeLimit });
   const logs = [];
   const app = await startApp(t, {
     toml,
     extend: ({ sites, state, comments }) => {
       const runnerUsed = agent ?? agentRunner(fake.settings, { unsafeSameUser });
-      return { agent: runnerUsed, reviews: new Reviews({ sites, state, comments, agent: runnerUsed, reviewer, log: (m) => logs.push(m) }) };
+      return { agent: runnerUsed, reviews: new Reviews({ sites, state, comments, agent: runnerUsed, reviewer, settings, clock, log: (m) => logs.push(m) }) };
     },
   });
   const { reviews } = app.extra;
@@ -710,3 +710,89 @@ test('over the wire: the preview lists the carried threads and a reply there lan
   assert.equal(commentsOf(app, 'live~sample').t1.replies.at(-1).text, 'Vom Preview aus.');
   assert.equal(app.comments.list(id, SHEET).comments.filter((c) => c.id === 't1').length, 1, 'never stored twice');
 });
+
+
+// ---- housekeeping (v0.2.3) ----
+
+const DAY = 24 * 60 * 60 * 1000;
+// Off whole days: the store's stamps may run a few ms ahead of the clock.
+const HOUR = 60 * 60 * 1000;
+const remoteHead = (bare, id) => sh('git', ['for-each-ref', '--format=%(objectname)', `refs/heads/review/${id}`], bare).trim() || null;
+
+test('housekeeping removes a closed review\'s branch left on origin, but not one that moved on or is a publish\'s result', async (t) => {
+  const { app, reviews, site, logs } = await setup(t, { steps: [{ local: [SHEET, EDITED] }, say('## t1\nx\n## t2\ny')] });
+  const { id } = await reviews.sendSite(anna, 'sample');
+  await roundDone(reviews, id);
+  await reviews.discard(anna, id);
+  const record = reviews.get(id);
+  assert.ok(record.tidied, 'a delete that worked needs no housekeeping');
+  assert.equal(remoteHead(app.bare, id), null);
+
+  // A delete that failed: the branch is still there at the commit this server pushed.
+  const staged = record.staged.commit;
+  sh('git', ['push', '-q', app.bare, `${staged}:refs/heads/review/${id}`], site.repoDir); // to the bare repo itself: origin is served by this process
+  delete record.tidied;
+  await reviews.housekeep();
+  assert.equal(remoteHead(app.bare, id), null, 'deleted by housekeeping');
+  assert.ok(reviews.get(id).tidied);
+  assert.ok(logs.some((m) => m.includes(`deleted review/${id}`)));
+
+  // Someone pushed on to it: it is theirs now.
+  const elsewhere = sh('git', ['rev-parse', 'origin/master'], site.repoDir).trim();
+  sh('git', ['push', '-q', app.bare, `${elsewhere}:refs/heads/review/${id}`], site.repoDir);
+  delete record.tidied;
+  await reviews.housekeep();
+  assert.equal(remoteHead(app.bare, id), elsewhere, 'left alone');
+  assert.ok(logs.some((m) => m.includes('moved on')));
+
+  // A publish = "branch" result is never touched.
+  sh('git', ['push', '-q', '--force', app.bare, `${staged}:refs/heads/review/${id}`], site.repoDir);
+  delete record.tidied;
+  record.keptBranch = true;
+  await reviews.housekeep();
+  assert.equal(remoteHead(app.bare, id), staged);
+});
+
+test('idle open reviews are marked stale and, with expire_days, discarded by housekeeping', async (t) => {
+  let offset = 0;
+  const { app, reviews } = await setup(t, {
+    steps: [{ local: [SHEET, EDITED] }, say('## t1\nx\n## t2\ny')],
+    settings: () => ({ review: { staleDays: 3, expireDays: 5 } }),
+    clock: () => Date.now() + offset,
+  });
+  const { id } = await reviews.sendSite(anna, 'sample');
+  await roundDone(reviews, id);
+  const live = commentsOf(app, 'live~sample');
+  assert.equal(app.comments.lastActivity(id), [live.t1.updatedAt, live.t2.updatedAt].sort().at(-1), 'its discussion counts as activity');
+
+  await reviews.housekeep();
+  assert.deepEqual(pick(reviews.view(reviews.get(id))), { idleDays: 0, stale: false, expiresInDays: 5, status: 'open' });
+
+  offset = 4 * DAY + HOUR;
+  await reviews.housekeep();
+  assert.deepEqual(pick(reviews.view(reviews.get(id))), { idleDays: 4, stale: true, expiresInDays: 1, status: 'open' });
+  assert.equal(reviews.openFor('sample')[0].stale, true, 'the live page lists it as idle');
+
+  offset = 6 * DAY + HOUR;
+  await reviews.housekeep();
+  const view = reviews.view(reviews.get(id));
+  assert.equal(view.status, 'discarded');
+  assert.equal(view.notice, 'Discarded automatically after 6 idle days.');
+  assert.deepEqual(reviews.get(id).discardedBy, { id: 'pagepolish', name: 'pagepolish' });
+  assert.equal(remoteHead(app.bare, id), null, 'its branch is gone');
+  assert.deepEqual(app.comments.openThreads('live~sample').map((x) => x.comment.id).toSorted(), ['t1', 't2'], 'its threads are open again');
+});
+
+test('without expire_days an idle review stays, only marked stale', async (t) => {
+  let offset = 0;
+  const { reviews } = await setup(t, { steps: [{ local: [SHEET, EDITED] }, say('## t1\nx\n## t2\ny')], clock: () => Date.now() + offset });
+  const { id } = await reviews.sendSite(anna, 'sample');
+  await roundDone(reviews, id);
+  offset = 400 * DAY + HOUR;
+  await reviews.housekeep();
+  assert.deepEqual(pick(reviews.view(reviews.get(id))), { idleDays: 400, stale: true, expiresInDays: null, status: 'open' });
+});
+
+function pick(view) {
+  return { idleDays: view.idleDays, stale: view.stale, expiresInDays: view.expiresInDays, status: view.status };
+}

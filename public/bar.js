@@ -44,6 +44,11 @@
       changes: 'Changes', loading: 'Loading …', round: function (n) { return 'Round ' + n + ': '; },
       reviewBy: function (name) { return 'Review by ' + name + ': '; },
       backup: function (names) { return 'Backup: ' + names; },
+      idle: function (n, left) {
+        return 'Idle for ' + n + (n === 1 ? ' day' : ' days') + ': publish, send another round or discard.' +
+          (left === null || left === undefined ? '' : ' It is discarded automatically ' + (left ? 'in ' + left + (left === 1 ? ' day.' : ' days.') : 'soon.'));
+      },
+      idleShort: function (n) { return ' · idle ' + n + (n === 1 ? ' day' : ' days'); },
       openAnyway: 'Open the preview anyway', withWarnings: ' (with warnings)',
       published: 'Published.', discarded: 'Discarded; the threads are open again.', failedRequest: 'The request failed.',
       phase: {
@@ -63,6 +68,11 @@
       changes: 'Änderungen', loading: 'Wird geladen …', round: function (n) { return 'Runde ' + n + ': '; },
       reviewBy: function (name) { return 'Review von ' + name + ': '; },
       backup: function (names) { return 'Sicherung: ' + names; },
+      idle: function (n, left) {
+        return 'Seit ' + n + (n === 1 ? ' Tag' : ' Tagen') + ' ruhig: veröffentlichen, eine weitere Runde senden oder verwerfen.' +
+          (left === null || left === undefined ? '' : ' Wird ' + (left ? 'in ' + left + (left === 1 ? ' Tag' : ' Tagen') : 'demnächst') + ' automatisch verworfen.');
+      },
+      idleShort: function (n) { return ' · seit ' + n + (n === 1 ? ' Tag' : ' Tagen') + ' ruhig'; },
       openAnyway: 'Vorschau trotzdem öffnen', withWarnings: ' (mit Warnungen)',
       published: 'Veröffentlicht.', discarded: 'Verworfen; die Diskussionen sind wieder offen.', failedRequest: 'Die Anfrage ist fehlgeschlagen.',
       phase: {
@@ -374,6 +384,7 @@
     parts.push(countRow(sendSite));
     var items = (me.reviews || []).map(function (r) {
       var marker = warned(r).length ? [el('span', 'warning', t.withWarnings)] : [];
+      if (r.stale) marker.push(el('span', 'warning idle', t.idleShort(r.idleDays)));
       return el('li', '', t.reviewBy(r.requester) + (t.phase[r.phase] || r.phase), marker.concat([link(previewUrl(r), t.preview)]));
     });
     if (items.length) parts.push(el('ul', 'reviews', null, items));
@@ -389,6 +400,7 @@
     if (r.error) parts.push(el('div', 'error', r.error));
     if (round && round.error && !running) parts.push(el('div', 'error', round.error));
     if (r.notice) parts.push(el('div', 'warning', r.notice));
+    if (r.stale && !running) parts.push(el('div', 'warning idle', t.idle(r.idleDays, r.expiresInDays)));
     if (r.held && !running) heldPart(parts, r);
     else if (round && !running && round.warnings.length) parts.push(warningList(round.warnings));
     var committed = r.rounds.some(function (x) { return x.commit; });

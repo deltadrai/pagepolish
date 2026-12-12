@@ -298,7 +298,17 @@ function parseReview(doc) {
   if (!Number.isSafeInteger(timeLimit) || timeLimit < 1) {
     throw new ConfigError('pagepolish.toml: review.time_limit must be a positive integer (seconds)');
   }
-  return { command, policy, folder, timeLimit };
+  // An open review nobody has touched for stale_days is marked idle; one idle
+  // for expire_days (0: never) is discarded by itself.
+  const staleDays = raw.stale_days ?? 14;
+  if (!Number.isSafeInteger(staleDays) || staleDays < 1) {
+    throw new ConfigError('pagepolish.toml: review.stale_days must be a positive integer (days)');
+  }
+  const expireDays = raw.expire_days ?? 0;
+  if (!Number.isSafeInteger(expireDays) || expireDays < 0 || (expireDays > 0 && expireDays <= staleDays)) {
+    throw new ConfigError('pagepolish.toml: review.expire_days must be 0 (never) or a whole number of days greater than review.stale_days');
+  }
+  return { command, policy, folder, timeLimit, staleDays, expireDays };
 }
 
 export function parseSettings(text) {

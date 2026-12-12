@@ -226,19 +226,24 @@ test('parseSettings validates [agent]', () => {
 });
 
 test('parseSettings: [review] defaults', () => {
-  assert.deepEqual(parseSettings(ROLES).review, { command: null, policy: '', folder: 'refuse', timeLimit: 300 });
-  assert.deepEqual(parseSettings(`${ROLES}[review]\n`).review, { command: null, policy: '', folder: 'refuse', timeLimit: 300 });
+  const defaults = { command: null, policy: '', folder: 'refuse', timeLimit: 300, staleDays: 14, expireDays: 0 };
+  assert.deepEqual(parseSettings(ROLES).review, defaults);
+  assert.deepEqual(parseSettings(`${ROLES}[review]\n`).review, defaults);
 });
 
 test('parseSettings reads [review]', () => {
   const s = parseSettings(`${ROLES}[review]\ncommand = ["claude-acp", "--x"]\npolicy = "Links to youtube.com are fine."\nfolder = "warn"\ntime_limit = 60\n`);
-  assert.deepEqual(s.review, { command: ['claude-acp', '--x'], policy: 'Links to youtube.com are fine.', folder: 'warn', timeLimit: 60 });
+  assert.deepEqual(s.review, { command: ['claude-acp', '--x'], policy: 'Links to youtube.com are fine.', folder: 'warn', timeLimit: 60, staleDays: 14, expireDays: 0 });
+  const idle = parseSettings(`${ROLES}[review]\nstale_days = 7\nexpire_days = 30\n`).review;
+  assert.deepEqual([idle.staleDays, idle.expireDays], [7, 30]);
   assert.equal(parseSettings(`${ROLES}[review]\nfolder = "off"\n`).review.folder, 'off');
   assert.equal(parseSettings(`${ROLES}[review]\npolicy = "${'x'.repeat(4000)}"\n`).review.policy.length, 4000);
 });
 
 test('parseSettings validates [review], naming the key', () => {
   throwsConfig(() => parseSettings(`review = 1\n${ROLES}`), '[review]');
+  for (const v of ['0', '-1', '1.5', '"7"']) throwsConfig(() => parseSettings(`${ROLES}[review]\nstale_days = ${v}\n`), 'review.stale_days');
+  for (const v of ['-1', '1.5', '"30"', '14', '3']) throwsConfig(() => parseSettings(`${ROLES}[review]\nexpire_days = ${v}\n`), 'review.expire_days');
   for (const command of ['[]', '"claude-acp"', '[1]', '[""]']) {
     throwsConfig(() => parseSettings(`${ROLES}[review]\ncommand = ${command}\n`), 'review.command');
   }
