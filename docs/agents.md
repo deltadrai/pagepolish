@@ -7,7 +7,7 @@ image and point `[agent].command` at it.
 Gemini CLI as an example (it speaks ACP with `gemini --acp`):
 
 ```Dockerfile
-FROM ghcr.io/deltadrai/pagepolish:v0.2.3
+FROM ghcr.io/deltadrai/pagepolish:v0.2.4
 USER root
 RUN npm install --global @google/gemini-cli@0.73.0
 ```

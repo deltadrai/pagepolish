@@ -16,6 +16,13 @@
 | Git site | any git remote over HTTPS | `/<site>/` | on a review branch, in rounds, with a preview; a human publishes |
 | Folder pages | one WebDAV folder (Nextcloud, ownCloud, ...) | `/` | in place, at once, with a dated backup next to the file |
 
+Every page of both kinds is also served **as it is**, without the bar and the
+comments, at `/_pagepolish/plain/<path>` (for example `/_pagepolish/plain/<site>/`
+or `/_pagepolish/plain/<folder page>`), behind the same login and view role. Use
+it to look at a page the way it is published, or would be where nothing
+publishes it, such as a private repository or a WebDAV folder. Relative links
+stay inside the plain view. Previews have no plain view.
+
 Comments, review state and the configuration live as plain JSON and TOML in
 one git repository that you own (the state repository). They survive the
 container and can be read without pagepolish.

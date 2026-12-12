@@ -18,6 +18,8 @@
 //   /_pagepolish/preview/<id>/<path>            an open review's site folder; held
 //                                 while it has warnings the user has not acknowledged
 //   /                             the sites the user may view
+//   /_pagepolish/plain/<path>     a live site page or folder page as it is: no
+//                                 bar, no comments (the same login and view role)
 //   /<site>/<path>                the live site, with the bar injected
 //   any other path                the WebDAV folder, if one is configured
 import crypto from 'node:crypto';
@@ -183,7 +185,8 @@ export function createHandler(ctx) {
     page(res, 200, 'Sites', items ? `<ul>${items}</ul>` : '<p>No sites are set up yet.</p>');
   }
 
-  async function site(req, res, url, pathname, [name, ...rest]) {
+  // `bar: false` serves the pages as they are (the plain route).
+  async function site(req, res, url, pathname, [name, ...rest], { bar = true } = {}) {
     const state = sites.get(name);
     if (rest.length === 0) return redirect(res, 301, `${pathname}/${url.search}`);
     if (!state.siteDir) return text(res, 503, 'This site is temporarily unavailable.');
@@ -196,7 +199,7 @@ export function createHandler(ctx) {
       return dir ? redirect(res, 301, `${pathname}/${url.search}`) : text(res, 404, 'Not found');
     }
     try {
-      await sendFile(req, res, file, { html: isHtml(file) });
+      await sendFile(req, res, file, { html: isHtml(file), bar });
     } catch (error) {
       if (error.code === 'ENOENT') return text(res, 404, 'Not found');
       throw error;
@@ -206,7 +209,7 @@ export function createHandler(ctx) {
   // A page or file of the WebDAV folder. Returns false, having sent nothing,
   // for "/" when the folder has no index page or cannot be read: the caller
   // shows the site list instead.
-  async function folder(req, res, url, pathname, segments, webdav) {
+  async function folder(req, res, url, pathname, segments, webdav, { bar = true } = {}) {
     const isDir = segments[segments.length - 1] === '';
     const rel = (isDir ? [...segments.slice(0, -1), 'index.html'] : segments).join('/');
     let file;
@@ -221,7 +224,7 @@ export function createHandler(ctx) {
       return text(res, 502, 'The folder is temporarily unavailable.');
     }
     if (!file) return pathname === '/' ? false : text(res, 404, 'Not found');
-    sendBuffer(req, res, file.body, { html: isHtml(rel), type: file.type });
+    sendBuffer(req, res, file.body, { html: isHtml(rel), bar, type: file.type });
     return true;
   }
 
@@ -433,6 +436,16 @@ export function createHandler(ctx) {
     }
   }
 
+  // /_pagepolish/plain/<path>: what <path> serves, a git site's page or the
+  // folder's, without the bar: to look at a page as it is published, or would
+  // be where nothing publishes it. Never the app's own paths or previews.
+  async function plain(req, res, url, pathname, segments) {
+    if (sites.get(segments[0])) return site(req, res, url, pathname, segments, { bar: false });
+    const webdav = segments[0] !== '_pagepolish' && ctx.webdav?.();
+    if (webdav && await folder(req, res, url, pathname, segments, webdav, { bar: false }) !== false) return;
+    return text(res, 404, 'Not found');
+  }
+
   // Everything below "/" that is not the app: a git site (whose name shadows a
   // folder of the same name), else the folder, else the site list or a 404.
   async function content(req, res, url, pathname, user) {
@@ -441,6 +454,7 @@ export function createHandler(ctx) {
     const { segments } = parsed;
     if (sites.get(segments[0])) return site(req, res, url, pathname, segments);
     if (segments[0] === '_pagepolish' && segments[1] === 'preview' && segments.length > 2) return preview(req, res, url, pathname, user, segments);
+    if (segments[0] === '_pagepolish' && segments[1] === 'plain' && segments.length > 2) return plain(req, res, url, pathname, segments.slice(2));
     if (segments[0] === '_pagepolish') return text(res, 404, 'Not found');
     const webdav = ctx.webdav?.();
     if (webdav && await folder(req, res, url, pathname, segments, webdav) !== false) return;

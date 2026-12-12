@@ -355,3 +355,37 @@ test('a wrong WebDAV password is a 502 with no credentials in the body or the lo
   assert.match(logs.join('\n'), /401/);
   assert.doesNotMatch(logs.join('\n'), /wrong-pw-123|dav-secret|Basic /);
 });
+
+test('/_pagepolish/plain/ serves folder pages as they are, behind the same login', async (t) => {
+  const anon = await startApp(t, { dav: FILES });
+  const refused = await anon.browser().request('/_pagepolish/plain/angebot.html');
+  assert.equal(refused.status, 302);
+  assert.equal(refused.headers.get('location'), '/_pagepolish/login?next=%2F_pagepolish%2Fplain%2Fangebot.html');
+  assert.equal(anon.dav.requests.length, 0);
+
+  const { base, browser, dav } = await startApp(t, { dav: FILES });
+  const b = browser();
+  const page = await b.follow('/_pagepolish/plain/angebot.html');
+  assert.equal(page.status, 200);
+  assert.equal(page.headers.get('content-type'), 'text/html; charset=utf-8');
+  assert.equal(await page.text(), FILES['angebot.html']); // byte for byte: no bar, the page's own script kept
+
+  const dir = await b.request('/_pagepolish/plain/team%20x/');
+  assert.equal(await dir.text(), FILES['team x/index.html']);
+  const noSlash = await b.request('/_pagepolish/plain/team%20x?v=1');
+  assert.equal(noSlash.status, 301);
+  assert.equal(noSlash.headers.get('location'), '/_pagepolish/plain/team%20x/?v=1');
+  assert.equal(await (await b.request('/_pagepolish/plain/team%20x/logo.svg')).text(), FILES['team x/logo.svg']);
+  assert.equal((await b.request('/_pagepolish/plain/nothing.html')).status, 404);
+
+  const asked = dav.requests.length;
+  for (const bad of ['/_pagepolish/plain/.env', '/_pagepolish/plain/%2e%2e/angebot.html', '/_pagepolish/plain/_pagepolish/plain/angebot.html',
+    '/_pagepolish/plain/_pagepolish/bar.js', '/_pagepolish/plain']) {
+    assert.equal((await rawGet(base, bad, { cookie: b.cookie() })).status, 404, bad);
+  }
+  assert.equal(dav.requests.length, asked);
+
+  const nobody = await startApp(t, { dav: FILES, groups: ['somebody-else'] });
+  assert.equal((await nobody.browser().follow('/_pagepolish/plain/angebot.html')).status, 403);
+  assert.equal(nobody.dav.requests.length, 0);
+});
